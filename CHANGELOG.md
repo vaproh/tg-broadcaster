@@ -4,6 +4,24 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-08
+
+### Added
+
+- QR account login alongside phone-code login, with a method picker. QR is
+  recommended for invited users: no login code is pasted into a chat.
+- **Resend code** button with progress feedback; expired codes keep the login
+  session instead of forcing a restart.
+- Structured login logging (method, error type, elapsed time) in the per-user
+  Logs screen. Phone numbers, codes and passwords are never logged.
+- `qrcode[pil]` dependency for generating the QR image.
+
+### Changed
+
+- The code prompt explains Telegram's ~5 minute expiry and the shared-code
+  invalidation rule; QR is the default recommendation.
+- README and troubleshooting now cover QR, resend and code expiry.
+
 ## [1.0.1] - 2026-11-22
 
 ### Changed

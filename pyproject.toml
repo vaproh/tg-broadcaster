@@ -1,6 +1,6 @@
 [project]
 name = "tg-broadcaster"
-version = "1.0.1"
+version = "1.0.2"
 description = "Self-hosted Telegram control bot that posts formatted messages from your own accounts to groups on a schedule."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,7 +14,10 @@ classifiers = [
     "Operating System :: OS Independent",
     "Topic :: Communications :: Chat",
 ]
-dependencies = ["telethon>=1.45,<2"]
+dependencies = [
+    "qrcode[pil]>=8.2",
+    "telethon>=1.45,<2",
+]
 
 [project.urls]
 Homepage = "https://github.com/vaproh/tg-broadcaster"

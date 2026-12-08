@@ -97,11 +97,25 @@ Telegram credentials.
   `window.tz`, default `Asia/Kolkata`.
 - Scheduling uses epoch seconds; do not store naive datetimes.
 
+## Login
+
+- Two methods: **QR** (`client.qr_login()`, refresh every ~30 s while
+  `qr.wait()` runs, `SessionPasswordNeededError` → 2FA password) and **phone
+  code** (`send_code_request` + `sign_in`). QR is recommended: Telethon notes a
+  code sent through Telegram itself expires immediately, and a code pasted into
+  a chat can be invalidated.
+- `finish_login(client, name, reply)` takes an async `reply` callable so both the
+  message handler and the QR background task can finish a login.
+- `close_login()` cancels `qr_task` and disconnects the login client.
+- Never log phone numbers, codes, passwords or QR tokens. Log only the account
+  label, method and exception type. The code prompt has a Resend button; expired
+  codes must keep the stage so resend works.
+
 ## Tests
 
 - `self_check()` covers render, windows/day wrap, jitter, due, rich text, length,
-  migrations, rename/create/delete helpers, callback sizes, and the login state
-  machine.
+  migrations, rename/create/delete helpers, callback sizes, QR image generation
+  and the login state machine (name → method → phone → code/resend → 2FA).
 - Add asserts for new pure logic. Network/Telegram behaviour is out of scope for
   the offline check; state it as manually verified instead of claiming a test.
 - Run `uv run python app.py --self-check` and `docker build` before pushing.

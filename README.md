@@ -74,7 +74,7 @@ sender account. Or use the safer terminal login:
 
 ```bash
 docker compose stop
-docker compose run --rm tg-broadcaster python app.py --login alice
+docker compose run --rm -it tg-broadcaster python app.py --login alice
 docker compose up -d
 ```
 
@@ -87,7 +87,7 @@ The image is also published:
 docker pull ghcr.io/vaproh/tg-broadcaster:latest
 ```
 
-Image tags: `latest`, `1.0.1`, `1.0` (the `v` prefix is only on the git tag).
+Image tags: `latest`, `1.0.2`, `1.0` (the `v` prefix is only on the git tag).
 
 Compose uses the published image name and can build the same image locally.
 `TG_UID`/`TG_GID` must match the owner of the mounted files; the default is
@@ -161,17 +161,25 @@ Adding an account from the bot works immediately. Accounts added with
 
 ### Accounts
 
-- **＋ Add account** asks for a label, then phone → code → 2FA. The label is
-  only for the panel.
+- **＋ Add account** asks for a label, then offers **QR code** or **phone code**.
+  QR is recommended: open Telegram on the target account → Settings → Devices →
+  Link Desktop Device, and scan the code the bot sends (it refreshes every ~30 s).
+  Phone code asks for the number and then the code; the code expires in ~5 min and
+  has a **Resend code** button. 2FA asks for the password in the chat either way.
+  The label is only for the panel.
 - **🏷 Rename account** renames the label. Campaigns move with it; the Telegram
   session keeps working.
 - **▶️ Run all / ⏸ Stop all** toggles every campaign owned by that account.
 - An account with no valid session shows **⚠️ not logged in**.
 
-Prefer the terminal login for an account you care about: Telegram can reject a
-code pasted into a chat with “this code was previously shared by your account”.
-The panel deletes the code/password messages after reading them, but the
-terminal never puts them in Telegram at all.
+Prefer QR for invited users: no code is pasted into a chat. Terminal login is
+still the safest for an account you care about. Telegram explicitly expires a
+login code sent through its app if the code is shared into another chat; the
+panel deletes code/password messages after reading them, but the terminal never
+puts them in Telegram at all.
+
+Login events are written to **📜 Logs** with the error type only — never the
+phone number, code or password.
 
 ### Campaigns
 
@@ -364,7 +372,13 @@ python app.py --version       version
 ## Troubleshooting
 
 **“This code was previously shared by your account.”**
-Telegram refuses codes pasted into a chat. Use `--login` in the terminal.
+Telegram refuses codes pasted into a chat. Use **QR code** login from the panel,
+or `--login` in the terminal.
+
+**Login code expires repeatedly.**
+Telegram codes last ~5 minutes and can be invalidated when pasted into a chat.
+Tap **Resend code** and enter the newest code promptly, or use QR. The Logs
+screen now shows `login …: code expired after Ns` and other login errors.
 
 **A campaign says `could not find the input entity` / `ValueError`.**
 Use `@username`, make sure the account is a member and allowed to post, or send

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import io
 import json
 import logging
 import os
@@ -38,8 +39,9 @@ from telethon.errors import (
     UserBannedInChannelError,
 )
 from telethon.extensions import html as tg_html
+import qrcode
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "accounts.json"
@@ -1124,6 +1126,18 @@ async def dispatch_callback(event) -> None:
     elif data == "logincancel":
         await close_login()
         await open_screen(event, "home")
+    elif data == "loginqr":
+        await start_qr_login(event)
+    elif data == "loginphone":
+        state = UI.get("login")
+        if not state or state.get("stage") != "method":
+            await event.edit("This login expired. Start again with ＋ Add account.",
+                             buttons=LOGIN_CANCEL)
+            return
+        state["stage"] = "phone"
+        await event.edit(PHONE_PROMPT, buttons=LOGIN_CANCEL, parse_mode="html")
+    elif data == "loginresend":
+        await resend_code(event)
     elif data == "stopall":
         for acc in ACCOUNTS.values():
             acc.abort.set()
@@ -1292,15 +1306,52 @@ async def dispatch_callback(event) -> None:
 # ---------------------------------------------------------------- bot login
 
 LOGIN_CANCEL = [[Button.inline("‹ Back", b"logincancel", style="danger")]]
+CODE_BUTTONS = [
+    [Button.inline("🔄 Resend code", b"loginresend", style="primary")],
+    [Button.inline("‹ Back", b"logincancel", style="danger")],
+]
+METHOD_TEXT = (
+    "➕ <b>Add account</b>\n\n"
+    "Choose how to log in:\n\n"
+    "📱 <b>QR code</b> — scan from the target account: Telegram → Settings → "
+    "Devices → Link Desktop Device. No code is pasted into this chat.\n\n"
+    "🔢 <b>Phone code</b> — Telegram sends a code to the account's app. Do not "
+    "paste a code into another chat; Telegram invalidates shared codes. QR is safer."
+)
+METHOD_BUTTONS = [
+    [Button.inline("📱 QR code (recommended)", b"loginqr", style="success")],
+    [Button.inline("🔢 Phone code", b"loginphone")],
+    [Button.inline("‹ Back", b"logincancel", style="danger")],
+]
+PHONE_PROMPT = (
+    "Enter the phone number with country code:\n<code>+1234567890</code>\n\n"
+    "The code goes to that account's Telegram app, not SMS."
+)
+CODE_PROMPT = (
+    "Telegram sent a login code to the account's Telegram app. Send it here — "
+    "the message is deleted after use.\n\n"
+    "It expires in about 5 minutes. If it expires, tap <b>Resend code</b>.\n"
+    "Reminder: a code pasted into a chat can be invalidated by Telegram; QR login avoids this."
+)
+QR_CAPTION = (
+    "📱 <b>Scan to log in</b>\n\n"
+    "Open Telegram on the account you want to add → Settings → Devices → "
+    "Link Desktop Device, then scan this code.\n\n"
+    "The QR refreshes every ~30 seconds; scan the current one. /cancel to stop."
+)
 
 
 async def close_login() -> None:
     state = UI.get("login")
-    if state and state.get("client"):
-        try:
-            await state["client"].disconnect()
-        except Exception:
-            pass
+    if state:
+        task = state.get("qr_task")
+        if task and task is not asyncio.current_task():
+            task.cancel()
+        if state.get("client"):
+            try:
+                await state["client"].disconnect()
+            except Exception:
+                pass
     UI["login"] = None
 
 
@@ -1313,10 +1364,35 @@ async def start_login(event) -> None:
     await event.edit(text, buttons=LOGIN_CANCEL, parse_mode="html")
 
 
-async def finish_login(event) -> None:
-    state = UI["login"]
-    name = state["name"]
-    client = state["client"]
+def qr_png(url: str) -> io.BytesIO:
+    img = qrcode.make(url, border=4, box_size=10)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    buf.name = "login-qr.png"
+    return buf
+
+
+async def qr_edit(control, chat_id, message_id, url: str) -> int:
+    try:
+        await control.edit_message(
+            chat_id, message_id, file=qr_png(url), text=QR_CAPTION,
+            parse_mode="html", buttons=LOGIN_CANCEL,
+        )
+        return message_id
+    except Exception:
+        try:
+            await control.delete_messages(chat_id, [message_id])
+        except Exception:
+            pass
+        msg = await control.send_file(
+            chat_id, qr_png(url), caption=QR_CAPTION,
+            parse_mode="html", buttons=LOGIN_CANCEL,
+        )
+        return msg.id
+
+
+async def finish_login(client, name: str, reply) -> None:
     try:
         me = await client.get_me()
     finally:
@@ -1341,19 +1417,168 @@ async def finish_login(event) -> None:
         acc.ready = False
     ACCOUNTS[name] = acc
     UI["login"] = None
+    log_event(f"login {name}: success")
 
     if not fresh:
-        await event.reply("Session was created but the client did not connect; restart the bot.")
-    await event.reply(
+        await reply("Session was created but the client did not connect; restart the bot.")
+    await reply(
         f"✅ Logged in <b>{esc(name)}</b> as {esc(me.first_name)} "
         f"(@{esc(me.username or '—')}). Logout of other copies of this session "
         "if Telegram asks.",
         parse_mode="html",
     )
     text, rows = account_panel(name)
-    sent = await event.reply(text, buttons=rows, parse_mode="html")
+    sent = await reply(text, buttons=rows, parse_mode="html")
     UI["screen"] = ("account", (name,))
     UI["panel"] = sent.id
+
+
+async def qr_wait(uid: int, control, chat_id, name: str, client, qr,
+                  message_id: int) -> None:
+    CURRENT.set(uid)
+    try:
+        while True:
+            try:
+                left = (qr.expires - datetime.now(qr.expires.tzinfo)).total_seconds()
+                await qr.wait(timeout=max(5.0, min(25.0, left - 2)))
+                break
+            except asyncio.TimeoutError:
+                if not UI.get("login"):
+                    return
+                qr = await qr.recreate()
+                message_id = await qr_edit(control, chat_id, message_id, qr.url)
+                state = UI.get("login")
+                if state:
+                    state["qr"] = qr
+                    state["qr_message"] = message_id
+                log_event("login: QR refreshed")
+
+        if not UI.get("login"):
+            await client.disconnect()
+            return
+        log_event("login: QR scanned")
+
+        async def reply(text, **kwargs):
+            return await control.send_message(chat_id, text, **kwargs)
+
+        await finish_login(client, name, reply)
+        try:
+            await control.edit_message(
+                chat_id, message_id, text="✅ QR login complete.", buttons=None
+            )
+        except Exception:
+            pass
+    except SessionPasswordNeededError:
+        state = UI.get("login")
+        if state:
+            state.update(stage="password", client=client, qr_task=None)
+        log_event("login: 2FA required (QR)")
+        text = ("✅ QR scanned. Two-step verification is on — send the password; "
+                "the message is deleted after use.")
+        try:
+            await control.edit_message(chat_id, message_id, text=text,
+                                       buttons=LOGIN_CANCEL, parse_mode="html")
+        except Exception:
+            await control.send_message(chat_id, text, buttons=LOGIN_CANCEL,
+                                       parse_mode="html")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.exception("QR login failed")
+        log_event(f"login: QR {type(exc).__name__}")
+        if UI.get("login"):
+            UI["login"] = None
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        try:
+            await control.send_message(
+                chat_id,
+                f"QR login failed: {type(exc).__name__}. Start again with ＋ Add account.",
+                buttons=LOGIN_CANCEL,
+            )
+        except Exception:
+            pass
+
+
+async def start_qr_login(event) -> None:
+    state = UI.get("login")
+    if not state or state.get("stage") != "method":
+        await event.edit("This login expired. Start again with ＋ Add account.",
+                         buttons=LOGIN_CANCEL)
+        return
+    await event.edit("Creating a QR login…", buttons=LOGIN_CANCEL)
+    SESSIONS.mkdir(exist_ok=True)
+    client = TelegramClient(str(SESSIONS / state["name"]), API_ID, API_HASH)
+    try:
+        await client.connect()
+        qr = await client.qr_login()
+    except FloodWaitError as exc:
+        await close_login()
+        await event.edit(f"Telegram asked to wait {exc.seconds}s. Start again later.",
+                         buttons=LOGIN_CANCEL)
+        return
+    except Exception as exc:
+        log.exception("QR start failed")
+        log_event(f"login: QR start {type(exc).__name__}")
+        await close_login()
+        await event.edit(f"Could not start QR login: {type(exc).__name__}.",
+                         buttons=LOGIN_CANCEL)
+        return
+    state.update(client=client, qr=qr, stage="qr")
+    try:
+        msg = await event.client.send_file(
+            event.chat_id, qr_png(qr.url), caption=QR_CAPTION,
+            parse_mode="html", buttons=LOGIN_CANCEL,
+        )
+    except Exception as exc:
+        log.exception("QR send failed")
+        log_event(f"login: QR send {type(exc).__name__}")
+        await close_login()
+        await event.reply(f"Could not send the QR code: {type(exc).__name__}.")
+        return
+    state["qr_message"] = msg.id
+    state["qr_task"] = asyncio.create_task(
+        qr_wait(CURRENT.get(), event.client, event.chat_id,
+                state["name"], client, qr, msg.id)
+    )
+    log_event("login: QR shown")
+
+
+async def resend_code(event) -> None:
+    state = UI.get("login")
+    if not state or state.get("stage") != "code" or not state.get("client"):
+        await event.edit("This login expired. Start again with ＋ Add account.",
+                         buttons=LOGIN_CANCEL)
+        return
+    try:
+        await event.edit("Requesting a new code from Telegram…", buttons=None)
+    except Exception:
+        pass
+    try:
+        sent = await state["client"].send_code_request(state["phone"])
+    except FloodWaitError as exc:
+        log_event(f"login: resend flood {exc.seconds}s")
+        await event.edit(
+            f"Telegram asked to wait {exc.seconds}s before another code.",
+            buttons=CODE_BUTTONS,
+        )
+        return
+    except Exception as exc:
+        log.exception("resend failed")
+        log_event(f"login: resend {type(exc).__name__}")
+        await event.edit(
+            f"Could not resend: {type(exc).__name__}. Try again in a moment.",
+            buttons=CODE_BUTTONS,
+        )
+        return
+    state.update(code_hash=sent.phone_code_hash, attempts=0, code_sent=time.time())
+    log_event(f"login {state['name']}: code resent")
+    try:
+        await event.edit(CODE_PROMPT, buttons=CODE_BUTTONS, parse_mode="html")
+    except Exception:
+        await event.reply(CODE_PROMPT, buttons=CODE_BUTTONS, parse_mode="html")
 
 
 async def handle_login(event, text: str) -> None:
@@ -1377,11 +1602,12 @@ async def handle_login(event, text: str) -> None:
                                   buttons=LOGIN_CANCEL)
                 return
             state["name"] = name
-            state["stage"] = "phone"
-            await event.reply(
-                "Enter the phone number with country code:\n<code>+1234567890</code>",
-                buttons=LOGIN_CANCEL, parse_mode="html",
-            )
+            state["stage"] = "method"
+            await event.reply(METHOD_TEXT, buttons=METHOD_BUTTONS, parse_mode="html")
+
+        elif stage == "method":
+            await event.reply("Choose QR code or phone code above, or /cancel.",
+                              buttons=METHOD_BUTTONS, parse_mode="html")
 
         elif stage == "phone":
             phone = text.strip().replace(" ", "")
@@ -1392,15 +1618,19 @@ async def handle_login(event, text: str) -> None:
             SESSIONS.mkdir(exist_ok=True)
             client = TelegramClient(str(SESSIONS / state["name"]), API_ID, API_HASH)
             await client.connect()
+            progress = await event.reply(
+                "Requesting a login code from Telegram…", buttons=LOGIN_CANCEL
+            )
             sent = await client.send_code_request(phone)
             state.update(client=client, phone=phone,
-                         code_hash=sent.phone_code_hash, stage="code")
-            await event.reply(
-                "Telegram sent a login code to your Telegram app. Send it here — "
-                "the message is deleted after use.\n\n"
-                f"Account will be saved as <code>{esc(state['name'])}</code>.",
-                buttons=LOGIN_CANCEL, parse_mode="html",
-            )
+                         code_hash=sent.phone_code_hash, code_sent=time.time(),
+                         stage="code")
+            try:
+                await progress.edit(CODE_PROMPT, buttons=CODE_BUTTONS, parse_mode="html")
+            except Exception:
+                await event.reply(CODE_PROMPT, buttons=CODE_BUTTONS, parse_mode="html")
+            kind = type(getattr(sent, "type", None)).__name__
+            log_event(f"login {state['name']}: code requested ({kind})")
 
         elif stage == "code":
             try:
@@ -1410,6 +1640,7 @@ async def handle_login(event, text: str) -> None:
             code = text.strip().replace(" ", "")
             state["attempts"] += 1
             if state["attempts"] > 3:
+                log_event(f"login {state['name']}: too many wrong codes")
                 await close_login()
                 await event.reply("Too many wrong codes. Start again with ＋ Add account.")
                 return
@@ -1420,6 +1651,7 @@ async def handle_login(event, text: str) -> None:
                 )
             except SessionPasswordNeededError:
                 state["stage"] = "password"
+                log_event(f"login {state['name']}: 2FA required")
                 await event.reply(
                     "Two-step verification is on. Send the password — the message "
                     "is deleted after use.",
@@ -1427,13 +1659,21 @@ async def handle_login(event, text: str) -> None:
                 )
                 return
             except PhoneCodeInvalidError:
-                await event.reply("Wrong code, try again.", buttons=LOGIN_CANCEL)
+                log_event(f"login {state['name']}: code invalid")
+                await event.reply("Wrong code, try again or tap Resend code.",
+                                  buttons=CODE_BUTTONS)
                 return
             except PhoneCodeExpiredError:
-                await close_login()
-                await event.reply("The code expired. Start again with ＋ Add account.")
+                elapsed = max(0.0, time.time() - (state.get("code_sent") or time.time()))
+                state["attempts"] = 0
+                log_event(f"login {state['name']}: code expired after {elapsed:.0f}s")
+                await event.reply(
+                    f"The code expired after {elapsed:.0f}s (Telegram codes last ~5 min). "
+                    "Tap Resend code for a new one.",
+                    buttons=CODE_BUTTONS,
+                )
                 return
-            await finish_login(event)
+            await finish_login(state["client"], state["name"], event.reply)
 
         elif stage == "password":
             try:
@@ -1443,18 +1683,26 @@ async def handle_login(event, text: str) -> None:
             try:
                 await state["client"].sign_in(password=text)
             except PasswordHashInvalidError:
+                log_event(f"login {state['name']}: wrong 2FA password")
                 await event.reply("Wrong password, try again.", buttons=LOGIN_CANCEL)
                 return
-            await finish_login(event)
+            await finish_login(state["client"], state["name"], event.reply)
+
+        elif stage == "qr":
+            await event.reply("Scan the QR code above, or /cancel to stop.",
+                              buttons=LOGIN_CANCEL)
 
     except FloodWaitError as exc:
+        log_event(f"login: flood {exc.seconds}s")
         await close_login()
         await event.reply(f"Telegram asked to wait {exc.seconds}s. Start again later.")
     except PhoneNumberInvalidError:
+        log_event("login: phone rejected")
         await close_login()
         await event.reply("That phone number was rejected. Start again with ＋ Add account.")
     except Exception as exc:
         log.exception("login failed")
+        log_event(f"login: {type(exc).__name__}")
         await close_login()
         await event.reply(f"Login failed: {type(exc).__name__}. Start again with ＋ Add account.")
 
@@ -1813,15 +2061,19 @@ async def _login_check() -> None:
         async def connect(self):
             pass
 
+        sent = 0
+
         async def send_code_request(self, phone):
             assert phone == "+4915112345678"
-            return SimpleNamespace(phone_code_hash="hash")
+            self.sent += 1
+            return SimpleNamespace(phone_code_hash=f"hash{self.sent}",
+                                   type=SimpleNamespace())
 
         async def sign_in(self, **kwargs):
             if "password" in kwargs:
                 self.password = kwargs["password"]
                 return
-            assert kwargs["phone_code_hash"] == "hash"
+            assert kwargs["phone_code_hash"].startswith("hash")
             if kwargs["code"] != "111":
                 raise PhoneCodeInvalidError(request=None)
             raise SessionPasswordNeededError(request=None)
@@ -1835,21 +2087,29 @@ async def _login_check() -> None:
     class FakeEvent:
         def __init__(self):
             self.replies = []
+            self.edits = []
 
         async def reply(self, text, **kwargs):
             self.replies.append(text)
-            return SimpleNamespace(id=1)
+
+            async def edit(*args, **kwargs):
+                return None
+
+            return SimpleNamespace(id=1, edit=edit)
 
         async def delete(self):
             pass
 
-        async def edit(self, *args, **kwargs):
+        async def edit(self, text=None, *args, **kwargs):
+            self.edits.append(text)
+
+        async def answer(self, *args, **kwargs):
             pass
 
-    global TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH
+    global TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH, STATE_PATH
 
     test_uid = 424243
-    saved = (TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH)
+    saved = (TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH, STATE_PATH)
     event = FakeEvent()
     root = Path(tempfile.mkdtemp())
     token = CURRENT.set(test_uid)
@@ -1858,6 +2118,7 @@ async def _login_check() -> None:
     user["sessions"] = root / "sessions"
     user["sessions"].mkdir(parents=True)
     CONFIG_PATH = root / "accounts.json"
+    STATE_PATH = root / "state.json"
     TASKS = []
     TelegramClient = FakeClient  # type: ignore[assignment]
 
@@ -1873,9 +2134,15 @@ async def _login_check() -> None:
     try:
         UI["login"] = {"stage": "name", "attempts": 0}
         await handle_login(event, "acc1")
-        assert UI["login"]["stage"] == "phone"
+        assert UI["login"]["stage"] == "method"
+        UI["login"]["stage"] = "phone"  # simulates the Phone code button
         await handle_login(event, "+49 151 12345678")
         assert UI["login"]["stage"] == "code"
+        first_hash = UI["login"]["code_hash"]
+        await resend_code(event)
+        assert UI["login"]["stage"] == "code"
+        assert UI["login"]["code_hash"] != first_hash
+        assert any("Requesting a new code" in (e or "") for e in event.edits)
         await handle_login(event, "999")
         assert UI["login"]["stage"] == "code", "bad code must keep the stage"
         await handle_login(event, "111")
@@ -1885,8 +2152,10 @@ async def _login_check() -> None:
         assert ACCOUNTS["acc1"].ready
         assert CFG["accounts"]["acc1"] == {"session": "acc1"}
         assert any("Logged in" in r for r in event.replies)
+        png = qr_png("tg://login?token=test")
+        assert png.getvalue().startswith(b"\x89PNG")
     finally:
-        (TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH) = saved
+        (TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH, STATE_PATH) = saved
         CURRENT.reset(token)
         USERS.pop(test_uid, None)
 
