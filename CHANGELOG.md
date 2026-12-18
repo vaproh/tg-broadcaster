@@ -4,6 +4,18 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-18
+
+### Added
+
+- One-hour message deletion check: each successful send records the message id
+  per group/account/campaign, and a background loop checks once after one hour.
+- Deleted messages trigger a Telegram notification to the campaign owner with
+  the group, campaign, post name and send time. The check entry is removed after
+  the result; messages are not monitored again.
+- Pending checks persist in `state.json` across restarts; check failures are
+  logged without producing a false deletion alert.
+
 ## [1.0.2] - 2026-12-08
 
 ### Added

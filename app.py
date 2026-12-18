@@ -41,13 +41,16 @@ from telethon.errors import (
 from telethon.extensions import html as tg_html
 import qrcode
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "accounts.json"
 STATE_PATH = ROOT / "state.json"
 
 TICK = 20
+# One-shot deletion check per sent message, then the entry is dropped.
+DELETION_CHECK_SECONDS = 3600
+DELETION_CHECK_TICK = 30
 MAX_LEN = 4096
 # Randomised waits: uniform(floor * value, value). 0.6 makes a 5 min delay 3-5 min.
 JITTER_FLOOR = 0.6
@@ -115,6 +118,7 @@ for _part in re.split(r"[,\s]+", os.environ.get("ALLOWED_USERS") or ""):
         ALLOWED.add(int(_part))
 
 TASKS: list = []
+BOT_CLIENT: TelegramClient | None = None
 CURRENT: ContextVar[int] = ContextVar("current_user", default=-1)
 USERS: dict[int, dict] = {}
 
@@ -584,28 +588,161 @@ def split_group(entry):
     return chat, extra
 
 
+# ---------------------------------------------------------------- deletion checks
+
+def group_label(chat, entity) -> str:
+    title = (getattr(entity, "title", None)
+             or getattr(entity, "first_name", "") or str(chat))
+    username = getattr(entity, "username", "") or ""
+    return f"{title} (@{username})" if username else str(title)
+
+
+def schedule_deletion_check(account: str, campaign: str, post: str, chat,
+                            entity, message_id: int,
+                            sent_at: float | None = None) -> str:
+    now = time.time() if sent_at is None else sent_at
+    key = f"{account}:{campaign}:{chat}:{message_id}:{int(now * 1000)}"
+    checks = STATE.get("_deletion_checks")
+    if not isinstance(checks, dict):
+        checks = {}
+        STATE["_deletion_checks"] = checks
+    checks[key] = {
+        "account": account,
+        "campaign": campaign,
+        "post": post,
+        "chat": chat,
+        "group": group_label(chat, entity),
+        "message_id": message_id,
+        "sent_at": now,
+        "check_at": now + DELETION_CHECK_SECONDS,
+    }
+    save_state()
+    return key
+
+
+async def verify_message(acc: Account, check: dict) -> tuple[str, str]:
+    if not acc.ready or acc.client is None:
+        return "error", "account not connected"
+    try:
+        entity = await acc.client.get_entity(check.get("chat"))
+        raw = await acc.client.get_messages(entity, ids=check.get("message_id"))
+    except FloodWaitError as exc:
+        return "error", f"flood wait {exc.seconds}s"
+    except Exception as exc:
+        return "error", type(exc).__name__
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    if (raw is None or getattr(raw, "id", None) in (None, 0)
+            or type(raw).__name__ == "MessageEmpty"):
+        return "deleted", ""
+    return "present", ""
+
+
+def deletion_notice(check: dict) -> str:
+    campaign = esc(check.get("campaign") or "—")
+    post = esc(Path(str(check.get("post") or "—")).stem)
+    group = esc(check.get("group") or check.get("chat") or "—")
+    sent = fmt_ist(float(check.get("sent_at") or 0))
+    return (
+        "🗑️ <b>Your message was deleted</b>\n\n"
+        f"Group: <b>{group}</b>\n"
+        f"Campaign: <code>{campaign}</code>\n"
+        f"Message: <code>{post}</code>\n"
+        f"Sent: {sent}\n\n"
+        "Checked once, 1 hour after sending. I won't monitor it again."
+    )
+
+
+async def notify_user(uid: int, text: str) -> bool:
+    if BOT_CLIENT is None:
+        log_event(f"notify {uid}: bot not connected")
+        return False
+    try:
+        await BOT_CLIENT.send_message(uid, text, parse_mode="html",
+                                      link_preview=False)
+        return True
+    except Exception as exc:
+        log_event(f"notify {uid}: {type(exc).__name__}")
+        return False
+
+
+async def check_due_deletions(now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    checked = 0
+    for uid in list(USERS):
+        if uid not in USERS:
+            continue
+        token = CURRENT.set(uid)
+        try:
+            checks = STATE.get("_deletion_checks")
+            if not isinstance(checks, dict) or not checks:
+                continue
+            due = [
+                key for key, check in list(checks.items())
+                if isinstance(check, dict)
+                and float(check.get("check_at", 0)) <= now
+            ]
+            for key in due:
+                check = checks.get(key)
+                if not isinstance(check, dict):
+                    continue
+                acc = ACCOUNTS.get(check.get("account"))
+                if acc is None:
+                    result, detail = "error", "account missing"
+                else:
+                    result, detail = await verify_message(acc, check)
+                checks.pop(key, None)
+                save_state()
+                checked += 1
+                if result == "deleted":
+                    log_event(
+                        f"{check.get('campaign')} · {check.get('group')}: "
+                        "message deleted (1h check)"
+                    )
+                    await notify_user(uid, deletion_notice(check))
+                elif result == "error":
+                    log_event(
+                        f"{check.get('campaign')} · {check.get('group')}: "
+                        f"deletion check failed ({detail})"
+                    )
+        except Exception:
+            log.exception("deletion check failed for user %s", uid)
+        finally:
+            CURRENT.reset(token)
+    return checked
+
+
+async def check_deletions_loop() -> None:
+    while True:
+        try:
+            await check_due_deletions()
+        except Exception:
+            log.exception("deletion check loop failed")
+        await asyncio.sleep(DELETION_CHECK_TICK)
+
+
 # ---------------------------------------------------------------- sending
 
 async def deliver(acc: Account, entity, body: str):
     for attempt in (0, 1):
         try:
-            await acc.client.send_message(
+            msg = await acc.client.send_message(
                 entity, body, parse_mode="html", link_preview=False
             )
-            return "sent", ""
+            return "sent", "", msg
         except FloodWaitError as exc:
             if attempt or exc.seconds > 3600:
-                return "abort", f"flood wait {exc.seconds}s"
+                return "abort", f"flood wait {exc.seconds}s", None
             await asyncio.sleep(exc.seconds + 2)
         except PeerFloodError:
-            return "abort", "PEER_FLOOD"
+            return "abort", "PEER_FLOOD", None
         except SlowModeWaitError as exc:
-            return "skipped", f"slow mode {exc.seconds}s"
+            return "skipped", f"slow mode {exc.seconds}s", None
         except (ChatWriteForbiddenError, UserBannedInChannelError, ChannelPrivateError) as exc:
-            return "skipped", type(exc).__name__
+            return "skipped", type(exc).__name__, None
         except Exception as exc:  # network, entity, formatting
-            return "failed", f"{type(exc).__name__}: {exc}"[:120]
-    return "failed", "unknown"
+            return "failed", f"{type(exc).__name__}: {exc}"[:120], None
+    return "failed", "unknown", None
 
 
 async def run_cycle(acc: Account, cname: str, camp: dict,
@@ -654,13 +791,16 @@ async def run_cycle(acc: Account, cname: str, camp: dict,
             log_event(f"{acc.name}/{cname} · {chat}: over {MAX_LEN} chars")
             continue
 
-        status, detail = await deliver(acc, entity, body)
+        status, detail, sent_msg = await deliver(acc, entity, body)
         if status == "sent":
             sent += 1
             try:
                 sample = tg_html.parse(body)[0][:200]
             except Exception:
                 sample = body[:200]
+            message_id = getattr(sent_msg, "id", None)
+            if message_id:
+                schedule_deletion_check(acc.name, cname, post_name, chat, entity, message_id)
         elif status == "skipped":
             skipped += 1
             notes.append(f"{chat}: {detail}")
@@ -726,6 +866,7 @@ def rename_campaign(old: str, new: str) -> bool:
     if old in STATE:
         STATE[new] = STATE.pop(old)
         save_state()
+    update_check_field("campaign", old, new)
     for acc in ACCOUNTS.values():
         acc.run_once.discard(old)
     save_config()
@@ -742,6 +883,7 @@ def rename_account(old: str, new: str) -> bool:
     acc = ACCOUNTS.pop(old)
     acc.name = new
     ACCOUNTS[new] = acc
+    update_check_field("account", old, new)
     save_config()
     return True
 
@@ -753,6 +895,19 @@ def move_campaign(cname: str, dst: str) -> bool:
     camp["account"] = dst
     save_config()
     return True
+
+
+def update_check_field(field: str, old, new) -> None:
+    checks = STATE.get("_deletion_checks")
+    if not isinstance(checks, dict):
+        return
+    changed = False
+    for check in checks.values():
+        if isinstance(check, dict) and check.get(field) == old:
+            check[field] = new
+            changed = True
+    if changed:
+        save_state()
 
 
 # ---------------------------------------------------------------- panels
@@ -1717,6 +1872,7 @@ def rename_post(old: str, new: str) -> bool:
     for camp in campaigns().values():
         if camp.get("post") == f"{old}.html":
             camp["post"] = f"{new}.html"
+    update_check_field("post", f"{old}.html", f"{new}.html")
     save_config()
     return True
 
@@ -1991,6 +2147,7 @@ async def cmd_login(name: str, uid: int = OWNER_ID) -> None:
 
 
 async def run_bot() -> None:
+    global BOT_CLIENT
     require_bot()
     load_users()
     (ROOT / "sessions").mkdir(exist_ok=True)
@@ -2020,8 +2177,10 @@ async def run_bot() -> None:
     me = await bot.get_me()
     log.info("control bot @%s is up (%d users, %d accounts)",
              me.username, len(USERS), total)
+    BOT_CLIENT = bot
     CURRENT.set(OWNER_ID)
     log_event(f"bot up · {len(USERS)} users · {total} accounts")
+    TASKS.append(asyncio.create_task(check_deletions_loop()))
     await bot.run_until_disconnected()
 
 
@@ -2158,6 +2317,96 @@ async def _login_check() -> None:
         (TelegramClient, start_user_client, worker, TASKS, CONFIG_PATH, STATE_PATH) = saved
         CURRENT.reset(token)
         USERS.pop(test_uid, None)
+
+
+async def _deletion_check() -> None:
+    from types import SimpleNamespace as NS
+
+    global BOT_CLIENT, CONFIG_PATH, STATE_PATH
+    test_uid = 424244
+    root = Path(tempfile.mkdtemp())
+    saved_paths = (CONFIG_PATH, STATE_PATH)
+    saved_bot = BOT_CLIENT
+    saved_user = USERS.get(test_uid)
+    token = CURRENT.set(test_uid)
+    USERS[test_uid] = make_user(test_uid)
+    user = USERS[test_uid]
+    user["posts"] = root / "posts"
+    user["sessions"] = root / "sessions"
+
+    class FakeAccountClient:
+        async def get_entity(self, chat):
+            return NS(title="Test Group", username="testgroup")
+
+        async def get_messages(self, entity, ids=None):
+            if ids == 3:
+                raise RuntimeError("unavailable")
+            return NS(id=ids) if ids in (1, 4) else None
+
+    class FakeSendClient:
+        async def send_message(self, entity, body, **kwargs):
+            return NS(id=99)
+
+    class FakeBot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, uid, text, **kwargs):
+            self.sent.append((uid, text, kwargs))
+
+    try:
+        CONFIG_PATH = root / "accounts.json"
+        STATE_PATH = root / "state.json"
+        acc = Account("a", "a")
+        acc.ready = True
+        acc.client = FakeAccountClient()
+        ACCOUNTS["a"] = acc
+        entity = NS(title="Test Group", username="testgroup")
+        now = 2_000_000_000.0
+        key1 = schedule_deletion_check("a", "camp", "ad-1.html", "@test",
+                                       entity, 1, sent_at=now - 3601)
+        key2 = schedule_deletion_check("a", "camp", "ad-1.html", "@test",
+                                       entity, 2, sent_at=now - 3601)
+        key3 = schedule_deletion_check("a", "camp", "ad-1.html", "@test",
+                                       entity, 3, sent_at=now - 3601)
+        key4 = schedule_deletion_check("a", "camp", "ad-1.html", "@test",
+                                       entity, 4, sent_at=now)
+        checks = STATE["_deletion_checks"]
+        assert checks[key1]["check_at"] - checks[key1]["sent_at"] == 3600
+
+        bot = FakeBot()
+        BOT_CLIENT = bot
+        assert await check_due_deletions(now=now) == 3
+        assert list(checks) == [key4], checks
+        assert len(bot.sent) == 1
+        uid, text, _ = bot.sent[0]
+        assert uid == test_uid
+        assert "Your message was deleted" in text
+        assert "Test Group (@testgroup)" in text
+        assert "camp" in text and "ad-1" in text
+        assert key1 not in checks and key2 not in checks and key3 not in checks
+        assert any("message deleted (1h check)" in e["text"] for e in STATE["_log"])
+        assert any("deletion check failed (RuntimeError)" in e["text"]
+                   for e in STATE["_log"])
+
+        assert await check_due_deletions(now=now + 1) == 0
+        assert await check_due_deletions(now=now + 3601) == 1
+        assert STATE["_deletion_checks"] == {}
+        assert len(bot.sent) == 1
+
+        send_acc = Account("s", "s")
+        send_acc.ready = True
+        send_acc.client = FakeSendClient()
+        status, detail, sent = await deliver(send_acc, entity, "hi")
+        assert status == "sent" and detail == "" and sent.id == 99
+    finally:
+        BOT_CLIENT = saved_bot
+        CONFIG_PATH, STATE_PATH = saved_paths
+        CURRENT.reset(token)
+        if saved_user is None:
+            USERS.pop(test_uid, None)
+        else:
+            USERS[test_uid] = saved_user
 
 
 def self_check() -> None:
@@ -2310,6 +2559,7 @@ def self_check() -> None:
             USERS[test_uid] = saved_user
 
     asyncio.run(_login_check())
+    asyncio.run(_deletion_check())
     print("self-check: OK")
 
 

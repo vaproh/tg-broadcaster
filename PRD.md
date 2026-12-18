@@ -121,6 +121,9 @@ from an account they control, only where they are allowed to post.
   slow mode and permission errors by skipping the target, with visible reasons.
 - FR-25: Multiple allowed Telegram ids each get an isolated workspace.
 - FR-26: The control bot ignores unknown senders.
+- FR-27: One hour after each successful send, check that group message once.
+  If deleted, notify the campaign owner with group, campaign and message name;
+  then discard the check. Never monitor that message again.
 
 ## 8. Non-functional requirements
 

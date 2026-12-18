@@ -34,6 +34,9 @@ group list + its own timing.
   accounts, campaigns, posts, sessions and logs.
 - **Manage from Telegram**: create/rename/delete accounts, campaigns and posts;
   pick groups; set windows; run once; pause; inspect status and logs.
+- **One-hour deletion check**: each successfully sent message is checked once
+  about an hour later. If it was deleted, the user gets a Telegram notification
+  naming the group, campaign and message; the check is then discarded.
 - **No web UI, no database, no external service**: one Python process and JSON
   files.
 
@@ -87,7 +90,7 @@ The image is also published:
 docker pull ghcr.io/vaproh/tg-broadcaster:latest
 ```
 
-Image tags: `latest`, `1.0.2`, `1.0` (the `v` prefix is only on the git tag).
+Image tags: `latest`, `1.0.3`, `1.0` (the `v` prefix is only on the git tag).
 
 Compose uses the published image name and can build the same image locally.
 `TG_UID`/`TG_GID` must match the owner of the mounted files; the default is
@@ -234,6 +237,21 @@ ids.
   flood waits. The state file keeps 200.
 - All timestamps are **IST, 12-hour with AM/PM** (`22/11/26 9:30 PM`). Window
   hours are the only 24-hour values.
+- **Deletion check**: one hour after each successful group send, the same sender
+  account asks Telegram whether that message id still exists. It is a one-shot
+  check — after the result the entry is dropped and never monitored again.
+  If the message was deleted, the control bot sends the campaign owner a message
+  such as:
+  ```
+  🗑️ Your message was deleted
+  Group: Group Name (@group)
+  Campaign: my_campaign
+  Message: ad-1
+  Sent: 18/12/26 9:15 AM
+  ```
+  If it is still present, nothing is sent. If the account can no longer access
+  the chat, the Logs screen records a check failure instead of claiming deletion.
+  Checks survive restarts and apply to messages sent after this version.
 
 ### Per-group text
 
@@ -368,6 +386,9 @@ python app.py --version       version
 - The minimum scheduled gap between groups is 15 s; run-once uses 10 s.
 - Numeric ids only resolve for chats the account has in its dialog list.
 - Session files are not encrypted at rest. Protect the host.
+- Deletion checks run in a background loop every 30 s, so the check happens
+  about one hour after sending (within ~30 s). Only messages sent after v1.0.3
+  are tracked; there is no backfill for older sends.
 
 ## Troubleshooting
 
