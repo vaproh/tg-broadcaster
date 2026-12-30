@@ -3,7 +3,7 @@ services:
     image: ghcr.io/vaproh/tg-broadcaster:latest
     build: .
     container_name: tg-broadcaster
-    restart: unless-stopped
+    restart: on-failure
     init: true
     user: "${TG_UID:-1000}:${TG_GID:-1000}"
     env_file: .env

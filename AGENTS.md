@@ -84,8 +84,9 @@ Telegram credentials.
 - `accounts.json`: `{"users": {"<uid>": {"accounts": {...}, "campaigns": {...}}}}`.
   Migrate old flat files through `migrate_config`.
 - `state.json`: per user, keyed by campaign `{last, next, result?, sample?}` plus
-  `_log` and `_deletion_checks` (pending one-shot deletion checks, keyed by a
-  composite string). `migrate_state` preserves `_` keys.
+  `_log`, `_deletion_checks` (pending one-shot deletion checks) and
+  `_auto_deletes` (pending auto-delete actions), keyed by composite strings.
+  `migrate_state` preserves `_` keys.
 - `save_config()`/`save_state()` merge `USERS` into the file; they preserve
   users not currently loaded. Do not write the files directly.
 - `RESULTS` is hydrated from `state.json` at startup and persisted via
@@ -117,21 +118,33 @@ Telegram credentials.
 - `schedule_deletion_check` runs for every successful send in `run_cycle` and
   stores account, campaign, post, chat, display group, message id, `sent_at` and
   `check_at = sent_at + 3600`.
-- `check_deletions_loop` ticks every 30 s and scans due entries across users.
-  `verify_message` fetches the id through the sender account: `None`/empty means
+- `maintenance_loop` ticks every 15 s, running `check_due_auto_deletes()` first
+  then `check_due_deletions()`. The order matters: an intentional auto-delete
+  removes any matching 1-hour check so it is not reported as an unexpected
+  deletion.
+- `verify_message` fetches the id through the sender account: `None`/empty means
   deleted, a message means present, an exception means check failed.
-- Every due entry is removed after one check, whether deleted, present or
-  failed. Deleted entries send `notify_user(uid, deletion_notice(check))` through
-  `BOT_CLIENT` (the control bot). Never notify for "present" or an access error;
-  log failures instead.
-- Renaming accounts/campaigns/posts updates pending check references.
+- Every due entry is removed after one run, whether deleted, present or failed.
+  Deleted 1-hour checks send `notify_user(uid, deletion_notice(check))` through
+  `BOT_CLIENT`. Auto-deletes delete the message through the sender account and
+  only log; never notify or fail the whole loop on one entry.
+- Campaign `delete_after_min` (0 = off) is applied in `run_cycle` via
+  `schedule_auto_delete`; it only affects future sends.
+- Renaming accounts/campaigns/posts updates pending check and auto-delete
+  references via `update_state_refs`.
+- `run_bot` authenticates the control bot before starting sender clients and
+  workers. `AccessTokenExpiredError`/`AccessTokenInvalidError`/`SessionRevokedError`
+  on the control bot must log a clear error and return cleanly (exit 0) so
+  `restart: on-failure` does not crash-loop. Never start workers before bot auth.
 
 ## Tests
 
 - `self_check()` covers render, windows/day wrap, jitter, due, rich text, length,
   migrations, rename/create/delete helpers, callback sizes, QR image generation,
   the login state machine (name → method → phone → code/resend → 2FA), and the
-  one-shot deletion check (deleted/present/error/not-due, notification, cleanup).
+  one-shot deletion check (deleted/present/error/not-due, notification, cleanup),
+  auto-delete scheduling/deleting/failure/suppression, the deleteafter panel and
+  pending input.
 - Add asserts for new pure logic. Network/Telegram behaviour is out of scope for
   the offline check; state it as manually verified instead of claiming a test.
 - Run `uv run python app.py --self-check` and `docker build` before pushing.

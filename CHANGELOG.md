@@ -4,6 +4,26 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-30
+
+### Added
+
+- Campaign **Delete after** setting: auto-delete sent messages after a chosen
+  window (presets from 5 min to 24 h, custom minutes, 0 = off). Pending
+  auto-deletes survive restarts; scheduled auto-deletion suppresses the 1-hour
+  "message deleted" alert for that message.
+
+### Fixed
+
+- Authenticate the control bot **before** starting sender clients/workers. A
+  revoked/expired bot token used to crash the container in a restart loop while
+  workers could resend a due campaign before the state was saved, spamming the
+  group.
+- A revoked/expired bot token now logs a clear error and exits cleanly; Compose
+  uses `restart: on-failure` so it does not loop. Sender accounts are not
+  connected until the control bot token is valid.
+- Maintenance loop ticks every 15 s for auto-delete and the one-hour check.
+
 ## [1.0.3] - 2026-12-18
 
 ### Added

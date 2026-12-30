@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo
 
 from telethon import Button, TelegramClient, events
 from telethon.errors import (
+    AccessTokenExpiredError,
+    AccessTokenInvalidError,
     ChannelPrivateError,
     ChatWriteForbiddenError,
     FloodWaitError,
@@ -35,13 +37,14 @@ from telethon.errors import (
     PhoneCodeInvalidError,
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
+    SessionRevokedError as ControlSessionRevokedError,
     SlowModeWaitError,
     UserBannedInChannelError,
 )
 from telethon.extensions import html as tg_html
 import qrcode
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "accounts.json"
@@ -50,7 +53,7 @@ STATE_PATH = ROOT / "state.json"
 TICK = 20
 # One-shot deletion check per sent message, then the entry is dropped.
 DELETION_CHECK_SECONDS = 3600
-DELETION_CHECK_TICK = 30
+MAINTENANCE_TICK = 15
 MAX_LEN = 4096
 # Randomised waits: uniform(floor * value, value). 0.6 makes a 5 min delay 3-5 min.
 JITTER_FLOOR = 0.6
@@ -65,6 +68,7 @@ DEFAULT_CAMPAIGN = {
     "groups": [],
     "interval_min": 60,
     "delay_s": 30,
+    "delete_after_min": 0,
     "window": {"start": "09:00", "end": "22:00", "tz": "Asia/Kolkata"},
     "days": ["all"],
     "active_from": None,
@@ -78,6 +82,7 @@ WINDOW_PRESETS = [
     ("10:00–20:00", "10:00", "20:00"),
     ("18:00–23:00", "18:00", "23:00"),
 ]
+DELETE_AFTER_PRESETS = [0, 5, 15, 30, 60, 120, 360, 720, 1440]
 
 HINTS = {
     "interval": "Send the interval in minutes (minimum 5).",
@@ -88,6 +93,8 @@ HINTS = {
                "Comma-separated @name, t.me/+invite (already joined), or -100… id."),
     "addgroups": ("Send groups to add, comma-separated. @name, t.me/+invite "
                   "(already joined), or -100… id. Existing ones are skipped."),
+    "deleteafter": ("Send the auto-delete window in minutes (1 or more; "
+                    "0 turns it off)."),
 }
 
 log = logging.getLogger("broadcaster")
@@ -620,6 +627,117 @@ def schedule_deletion_check(account: str, campaign: str, post: str, chat,
     return key
 
 
+def delete_after_text(minutes) -> str:
+    minutes = int(minutes or 0)
+    if minutes <= 0:
+        return "off"
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rest = divmod(minutes, 60)
+    if not rest:
+        return f"{hours} h"
+    return f"{hours} h {rest} min"
+
+
+def schedule_auto_delete(account: str, campaign: str, post: str, chat,
+                         entity, message_id: int, minutes: int,
+                         sent_at: float | None = None) -> str:
+    now = time.time() if sent_at is None else sent_at
+    key = f"{account}:{campaign}:{chat}:{message_id}:{int(now * 1000)}"
+    entries = STATE.get("_auto_deletes")
+    if not isinstance(entries, dict):
+        entries = {}
+        STATE["_auto_deletes"] = entries
+    entries[key] = {
+        "account": account,
+        "campaign": campaign,
+        "post": post,
+        "chat": chat,
+        "group": group_label(chat, entity),
+        "message_id": message_id,
+        "sent_at": now,
+        "delete_at": now + int(minutes) * 60,
+        "minutes": int(minutes),
+    }
+    save_state()
+    return key
+
+
+def drop_deletion_checks(account, chat, message_id) -> bool:
+    checks = STATE.get("_deletion_checks")
+    if not isinstance(checks, dict):
+        return False
+    drop = [
+        key for key, entry in checks.items()
+        if isinstance(entry, dict)
+        and entry.get("account") == account
+        and entry.get("chat") == chat
+        and entry.get("message_id") == message_id
+    ]
+    for key in drop:
+        checks.pop(key, None)
+    return bool(drop)
+
+
+async def delete_sent_message(acc: Account, entry: dict) -> tuple[str, str]:
+    if not acc.ready or acc.client is None:
+        return "error", "account not connected"
+    try:
+        entity = await acc.client.get_entity(entry.get("chat"))
+        await acc.client.delete_messages(entity, [entry.get("message_id")])
+    except FloodWaitError as exc:
+        return "error", f"flood wait {exc.seconds}s"
+    except Exception as exc:
+        return "error", type(exc).__name__
+    return "deleted", ""
+
+
+async def check_due_auto_deletes(now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    handled = 0
+    for uid in list(USERS):
+        if uid not in USERS:
+            continue
+        token = CURRENT.set(uid)
+        try:
+            entries = STATE.get("_auto_deletes")
+            if not isinstance(entries, dict) or not entries:
+                continue
+            due = [
+                key for key, entry in list(entries.items())
+                if isinstance(entry, dict)
+                and float(entry.get("delete_at", 0)) <= now
+            ]
+            for key in due:
+                entry = entries.get(key)
+                if not isinstance(entry, dict):
+                    continue
+                # Auto-deletion is intentional: do not let the 1h check report it
+                # back as an unexpected deletion.
+                if drop_deletion_checks(entry.get("account"), entry.get("chat"),
+                                        entry.get("message_id")):
+                    save_state()
+                acc = ACCOUNTS.get(entry.get("account"))
+                if acc is None:
+                    result, detail = "error", "account missing"
+                else:
+                    result, detail = await delete_sent_message(acc, entry)
+                entries.pop(key, None)
+                save_state()
+                handled += 1
+                label = (f"{entry.get('account')}/{entry.get('campaign')} · "
+                         f"{entry.get('group')}")
+                if result == "deleted":
+                    log_event(f"{label}: message auto-deleted")
+                else:
+                    log_event(f"{label}: auto-delete failed ({detail})")
+        except Exception:
+            log.exception("auto-delete check failed for user %s", uid)
+        finally:
+            CURRENT.reset(token)
+    return handled
+
+
 async def verify_message(acc: Account, check: dict) -> tuple[str, str]:
     if not acc.ready or acc.client is None:
         return "error", "account not connected"
@@ -712,13 +830,15 @@ async def check_due_deletions(now: float | None = None) -> int:
     return checked
 
 
-async def check_deletions_loop() -> None:
+async def maintenance_loop() -> None:
     while True:
         try:
+            # Auto-delete first so its own deletion is not reported as unexpected.
+            await check_due_auto_deletes()
             await check_due_deletions()
         except Exception:
-            log.exception("deletion check loop failed")
-        await asyncio.sleep(DELETION_CHECK_TICK)
+            log.exception("maintenance loop failed")
+        await asyncio.sleep(MAINTENANCE_TICK)
 
 
 # ---------------------------------------------------------------- sending
@@ -800,7 +920,14 @@ async def run_cycle(acc: Account, cname: str, camp: dict,
                 sample = body[:200]
             message_id = getattr(sent_msg, "id", None)
             if message_id:
-                schedule_deletion_check(acc.name, cname, post_name, chat, entity, message_id)
+                sent_at = time.time()
+                schedule_deletion_check(acc.name, cname, post_name, chat,
+                                        entity, message_id, sent_at=sent_at)
+                delete_after = int(camp.get("delete_after_min") or 0)
+                if delete_after > 0:
+                    schedule_auto_delete(acc.name, cname, post_name, chat,
+                                         entity, message_id, delete_after,
+                                         sent_at=sent_at)
         elif status == "skipped":
             skipped += 1
             notes.append(f"{chat}: {detail}")
@@ -866,7 +993,7 @@ def rename_campaign(old: str, new: str) -> bool:
     if old in STATE:
         STATE[new] = STATE.pop(old)
         save_state()
-    update_check_field("campaign", old, new)
+    update_state_refs("campaign", old, new)
     for acc in ACCOUNTS.values():
         acc.run_once.discard(old)
     save_config()
@@ -883,7 +1010,7 @@ def rename_account(old: str, new: str) -> bool:
     acc = ACCOUNTS.pop(old)
     acc.name = new
     ACCOUNTS[new] = acc
-    update_check_field("account", old, new)
+    update_state_refs("account", old, new)
     save_config()
     return True
 
@@ -897,15 +1024,16 @@ def move_campaign(cname: str, dst: str) -> bool:
     return True
 
 
-def update_check_field(field: str, old, new) -> None:
-    checks = STATE.get("_deletion_checks")
-    if not isinstance(checks, dict):
-        return
+def update_state_refs(field: str, old, new) -> None:
     changed = False
-    for check in checks.values():
-        if isinstance(check, dict) and check.get(field) == old:
-            check[field] = new
-            changed = True
+    for store in ("_deletion_checks", "_auto_deletes"):
+        entries = STATE.get(store)
+        if not isinstance(entries, dict):
+            continue
+        for entry in entries.values():
+            if isinstance(entry, dict) and entry.get(field) == old:
+                entry[field] = new
+                changed = True
     if changed:
         save_state()
 
@@ -983,6 +1111,7 @@ def campaign_panel(cname: str):
         f"{round(camp.get('delay_s') * JITTER_FLOOR)}–{camp.get('delay_s')} s)",
         f"Window: {esc(window_text(window))} {esc(window.get('tz', ''))}",
         f"Days: {esc(','.join(camp.get('days') or ['all']))}",
+        f"Delete after: {delete_after_text(camp.get('delete_after_min'))}",
         f"Next: {next_run_text(camp, next_ts)}",
     ]
     if result:
@@ -1003,6 +1132,8 @@ def campaign_panel(cname: str):
                        f"quick:delay:{cname}".encode())],
         [Button.inline(f"Window: {window_text(window)}",
                        f"win:{cname}".encode())],
+        [Button.inline(f"Delete after: {delete_after_text(camp.get('delete_after_min'))}",
+                       f"delafter:{cname}".encode())],
         [Button.inline(f"Days: {','.join(camp.get('days') or ['all'])}",
                        f"pend:days:{cname}".encode())],
         [Button.inline(f"Groups: {len(camp.get('groups') or [])}",
@@ -1130,6 +1261,35 @@ def window_panel(cname: str):
     return text, rows
 
 
+def deleteafter_panel(cname: str):
+    camp = campaign_of(cname) or {}
+    minutes = int(camp.get("delete_after_min") or 0)
+    text = (
+        "🗑 <b>Delete messages</b>\n\n"
+        f"Campaign: <b>{esc(cname)}</b>\n"
+        f"Current: <b>{delete_after_text(minutes)}</b>\n\n"
+        "Each message sent by this campaign is deleted by its sender account "
+        "after the chosen window. Off keeps messages. The setting applies to "
+        "messages sent after you change it.\n\n"
+        "Send a custom number of minutes (1 or more; 0 = off), or tap a preset.\n"
+        "Telegram may refuse deletion if the account lacks permission or the "
+        "message is too old."
+    )
+    rows, row = [], []
+    for value in DELETE_AFTER_PRESETS:
+        label = "off" if value == 0 else delete_after_text(value)
+        row.append(Button.inline(label, f"delset:{cname}:{value}".encode()))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([Button.inline("✏️ Custom", f"delcustom:{cname}".encode(),
+                               style="success")])
+    rows.append([Button.inline("‹ back", f"camp:{cname}".encode())])
+    return text, rows
+
+
 def groups_panel(cname: str):
     camp = campaign_of(cname) or {}
     groups = camp.get("groups") or []
@@ -1227,6 +1387,7 @@ PANELS = {
     "quickset": quickset_panel,
     "groups": groups_panel,
     "window": window_panel,
+    "deleteafter": deleteafter_panel,
     "accountpick": account_picker,
     "posts": posts_panel,
     "postpick": posts_panel,
@@ -1442,6 +1603,22 @@ async def dispatch_callback(event) -> None:
         rows = [[Button.inline("‹ cancel", f"win:{parts[1]}".encode())]]
         await show(event, HINTS["window"], rows)
         UI["pending"] = ("window", parts[1])
+    elif parts[0] == "delafter":
+        await open_screen(event, "deleteafter", parts[1])
+    elif parts[0] == "delset":
+        camp = campaign_of(parts[1])
+        try:
+            minutes = int(parts[2])
+        except (ValueError, IndexError):
+            minutes = -1
+        if camp and minutes >= 0:
+            camp["delete_after_min"] = minutes
+            save_config()
+        await open_screen(event, "deleteafter", parts[1])
+    elif parts[0] == "delcustom":
+        rows = [[Button.inline("‹ cancel", f"delafter:{parts[1]}".encode())]]
+        await show(event, HINTS["deleteafter"], rows)
+        UI["pending"] = ("deleteafter", parts[1])
     elif parts[0] == "groups":
         await open_screen(event, "groups", parts[1])
     elif parts[0] == "gadd":
@@ -1872,7 +2049,7 @@ def rename_post(old: str, new: str) -> bool:
     for camp in campaigns().values():
         if camp.get("post") == f"{old}.html":
             camp["post"] = f"{new}.html"
-    update_check_field("post", f"{old}.html", f"{new}.html")
+    update_state_refs("post", f"{old}.html", f"{new}.html")
     save_config()
     return True
 
@@ -1968,6 +2145,11 @@ def apply_pending(kind: str, cname: str, raw: str) -> str | None:
                 "end": f"{int(match.group(3)):02d}:{match.group(4)}",
                 "tz": (camp.get("window") or {}).get("tz", "Asia/Kolkata"),
             }
+        elif kind == "deleteafter":
+            minutes = int(value)
+            if minutes < 0:
+                return "Send a positive number of minutes, or 0 to turn it off."
+            camp["delete_after_min"] = minutes
         elif kind == "days":
             items = [d.strip().lower()[:3] for d in value.split(",") if d.strip()]
             if not items or any(d not in DAYS and d != "all" for d in items):
@@ -2151,13 +2333,37 @@ async def run_bot() -> None:
     require_bot()
     load_users()
     (ROOT / "sessions").mkdir(exist_ok=True)
-    total = 0
+
+    # Create account objects locally first; no sender network I/O yet.
     for uid, user in USERS.items():
         for name, conf in user["cfg"]["accounts"].items():
             if not NAME.match(name):
                 log.warning("user %s: skipping account %r", uid, name)
                 continue
             user["accounts"][name] = Account(name, conf.get("session", name))
+
+    # Authenticate the control bot before touching any sender session. If the
+    # token is bad/revoked, exit cleanly so no worker can send due campaigns in a
+    # restart loop.
+    bot = TelegramClient(str(ROOT / "sessions" / "control"), API_ID, API_HASH)
+    bot.add_event_handler(on_message, events.NewMessage())
+    bot.add_event_handler(on_callback, events.CallbackQuery())
+    try:
+        await bot.start(bot_token=BOT_TOKEN)
+    except (AccessTokenExpiredError, AccessTokenInvalidError,
+            ControlSessionRevokedError) as exc:
+        log.error(
+            "control bot authentication failed (%s); update BOT_TOKEN in .env "
+            "and start the container again", type(exc).__name__,
+        )
+        try:
+            await bot.disconnect()
+        except Exception:
+            pass
+        return
+
+    total = 0
+    for uid, user in USERS.items():
         for acc in user["accounts"].values():
             acc.client = await start_user_client(user["sessions"] / acc.session)
             if acc.client:
@@ -2170,18 +2376,21 @@ async def run_bot() -> None:
                     uid, acc.name, acc.session, uid,
                 )
 
-    bot = TelegramClient(str(ROOT / "sessions" / "control"), API_ID, API_HASH)
-    await bot.start(bot_token=BOT_TOKEN)
-    bot.add_event_handler(on_message, events.NewMessage())
-    bot.add_event_handler(on_callback, events.CallbackQuery())
     me = await bot.get_me()
     log.info("control bot @%s is up (%d users, %d accounts)",
              me.username, len(USERS), total)
     BOT_CLIENT = bot
     CURRENT.set(OWNER_ID)
     log_event(f"bot up · {len(USERS)} users · {total} accounts")
-    TASKS.append(asyncio.create_task(check_deletions_loop()))
-    await bot.run_until_disconnected()
+    TASKS.append(asyncio.create_task(maintenance_loop()))
+    try:
+        await bot.run_until_disconnected()
+    except (ControlSessionRevokedError, AccessTokenExpiredError,
+            AccessTokenInvalidError) as exc:
+        log.error(
+            "control bot authorization ended (%s); update BOT_TOKEN in .env "
+            "and start the container again", type(exc).__name__,
+        )
 
 
 def dry_run(uid: int = OWNER_ID) -> None:
@@ -2409,6 +2618,134 @@ async def _deletion_check() -> None:
             USERS[test_uid] = saved_user
 
 
+async def _auto_delete_check() -> None:
+    from types import SimpleNamespace as NS
+
+    global CONFIG_PATH, STATE_PATH
+    test_uid = 424245
+    root = Path(tempfile.mkdtemp())
+    saved_paths = (CONFIG_PATH, STATE_PATH)
+    saved_user = USERS.get(test_uid)
+    token = CURRENT.set(test_uid)
+    USERS[test_uid] = make_user(test_uid)
+    user = USERS[test_uid]
+    user["posts"] = root / "posts"
+    user["sessions"] = root / "sessions"
+
+    class FakeClient:
+        def __init__(self):
+            self.deleted = []
+
+        async def get_entity(self, chat):
+            return NS(title="Auto Group", username="autogroup")
+
+        async def delete_messages(self, entity, ids, **kwargs):
+            if 12 in ids:
+                raise RuntimeError("denied")
+            self.deleted.append(list(ids))
+
+    try:
+        CONFIG_PATH = root / "accounts.json"
+        STATE_PATH = root / "state.json"
+        acc = Account("a", "a")
+        acc.ready = True
+        acc.client = FakeClient()
+        ACCOUNTS["a"] = acc
+        entity = NS(title="Auto Group", username="autogroup")
+        now = 2_000_000_000.0
+
+        key1 = schedule_auto_delete("a", "camp", "ad.html", "@g", entity,
+                                    10, 30, sent_at=now - 1801)
+        key2 = schedule_auto_delete("a", "camp", "ad.html", "@g", entity,
+                                    11, 5, sent_at=now)
+        key3 = schedule_auto_delete("a", "camp", "ad.html", "@g", entity,
+                                    12, 1, sent_at=now - 61)
+        auto = STATE["_auto_deletes"]
+        assert auto[key1]["delete_at"] - auto[key1]["sent_at"] == 30 * 60
+        assert auto[key2]["delete_at"] - auto[key2]["sent_at"] == 5 * 60
+        assert delete_after_text(0) == "off"
+        assert delete_after_text(30) == "30 min"
+        assert delete_after_text(60) == "1 h"
+        assert delete_after_text(90) == "1 h 30 min"
+
+        # The 1h external-deletion check must be dropped with an auto-delete.
+        check_key = schedule_deletion_check("a", "camp", "ad.html", "@g",
+                                            entity, 10, sent_at=now - 1801)
+        assert check_key in STATE["_deletion_checks"]
+        assert await check_due_auto_deletes(now=now) == 2
+        assert acc.client.deleted == [[10]]
+        assert key1 not in auto and key3 not in auto
+        assert key2 in auto
+        assert check_key not in STATE["_deletion_checks"]
+        assert any("message auto-deleted" in e["text"] for e in STATE["_log"])
+        assert any("auto-delete failed (RuntimeError)" in e["text"]
+                   for e in STATE["_log"])
+
+        # Rename hooks update both pending auto-deletes and checks.
+        update_state_refs("campaign", "camp", "camp2")
+        assert auto[key2]["campaign"] == "camp2"
+        assert await check_due_auto_deletes(now=now + 301) == 1
+        assert auto == {}
+        assert acc.client.deleted[-1] == [11]
+    finally:
+        CONFIG_PATH, STATE_PATH = saved_paths
+        CURRENT.reset(token)
+        if saved_user is None:
+            USERS.pop(test_uid, None)
+        else:
+            USERS[test_uid] = saved_user
+
+
+async def _auth_order_check() -> None:
+    global TelegramClient, start_user_client, CONFIG_PATH, STATE_PATH, ROOT
+    global API_ID, API_HASH, BOT_TOKEN, OWNER_ID, ALLOWED
+    saved = (TelegramClient, start_user_client, CONFIG_PATH, STATE_PATH, ROOT,
+             API_ID, API_HASH, BOT_TOKEN, OWNER_ID, ALLOWED, dict(USERS))
+    root = Path(tempfile.mkdtemp())
+    called = {"sender_start": 0, "bot_start": 0, "disconnect": 0}
+
+    class FakeBot:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def add_event_handler(self, *args, **kwargs):
+            pass
+
+        async def start(self, **kwargs):
+            called["bot_start"] += 1
+            raise AccessTokenExpiredError(request=None)
+
+        async def disconnect(self):
+            called["disconnect"] += 1
+
+    async def fake_sender(path):
+        called["sender_start"] += 1
+        return None
+
+    try:
+        ROOT = root
+        (root / "sessions").mkdir()
+        CONFIG_PATH = root / "accounts.json"
+        STATE_PATH = root / "state.json"
+        CONFIG_PATH.write_text(json.dumps({
+            "users": {"123": {"accounts": {"acc": {"session": "acc"}},
+                              "campaigns": {}}},
+        }), encoding="utf-8")
+        API_ID, API_HASH, BOT_TOKEN, OWNER_ID = 1, "x", "bad", 123
+        ALLOWED = {123}
+        USERS.clear()
+        TelegramClient = FakeBot  # type: ignore[assignment]
+        start_user_client = fake_sender  # type: ignore[assignment]
+        await run_bot()
+        assert called == {"sender_start": 0, "bot_start": 1, "disconnect": 1}, called
+        assert USERS[123]["accounts"]["acc"].client is None
+    finally:
+        (TelegramClient, start_user_client, CONFIG_PATH, STATE_PATH, ROOT,
+         API_ID, API_HASH, BOT_TOKEN, OWNER_ID, ALLOWED, saved_users) = saved
+        USERS.clear()
+        USERS.update(saved_users)
+
+
 def self_check() -> None:
     tz = ZoneInfo("Europe/Berlin")
     friday = datetime(2026, 11, 13, 10, 0, tzinfo=tz)
@@ -2525,6 +2862,11 @@ def self_check() -> None:
         for row in rows:
             for b in row:
                 assert len(b.type.data) <= 64
+        text, rows = deleteafter_panel("renamed")
+        assert any("Delete" in text for _ in [0])
+        for row in rows:
+            for b in row:
+                assert len(b.type.data) <= 64
 
         user["state"] = {}
         log_event("hello")
@@ -2560,6 +2902,8 @@ def self_check() -> None:
 
     asyncio.run(_login_check())
     asyncio.run(_deletion_check())
+    asyncio.run(_auto_delete_check())
+    asyncio.run(_auth_order_check())
     print("self-check: OK")
 
 
