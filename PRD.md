@@ -124,11 +124,13 @@ from an account they control, only where they are allowed to post.
 - FR-27: One hour after each successful send, check that group message once.
   If deleted, notify the campaign owner with group, campaign and message name;
   then discard the check. Never monitor that message again.
-- FR-28: A campaign can auto-delete each sent message after a chosen number of
-  minutes (0 = off, presets and custom). Scheduled auto-deletions suppress the
-  1-hour external-deletion notification for that message.
+- FR-28: A campaign can delete existing messages it sent inside a chosen time
+  window (presets or custom IST range). The bot scans, shows per-group counts
+  and requires confirmation; only outgoing messages matching the campaign post
+  are removed. This is not a scheduled auto-delete.
 - FR-29: Authenticate the control bot before starting sender workers so a bad
-  or revoked bot token cannot cause restart-loop resends.
+  or revoked bot token cannot cause restart-loop resends. Scope control sessions
+  by bot id so a new bot token never reuses an old bot session.
 
 ## 8. Non-functional requirements
 

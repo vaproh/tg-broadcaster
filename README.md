@@ -34,8 +34,9 @@ group list + its own timing.
   accounts, campaigns, posts, sessions and logs.
 - **Manage from Telegram**: create/rename/delete accounts, campaigns and posts;
   pick groups; set windows; run once; pause; inspect status and logs.
-- **Auto-delete window**: each campaign can delete its sent messages after a
-  chosen number of minutes (off, presets or custom).
+- **Cleanup window**: from a campaign, delete messages that campaign already
+  sent within a chosen time window (recent presets or a custom IST range),
+  after a confirmation showing the matching count.
 - **One-hour deletion check**: each successfully sent message is checked once
   about an hour later. If it was deleted, the user gets a Telegram notification
   naming the group, campaign and message; the check is then discarded.
@@ -92,7 +93,7 @@ The image is also published:
 docker pull ghcr.io/vaproh/tg-broadcaster:latest
 ```
 
-Image tags: `latest`, `1.0.4`, `1.0` (the `v` prefix is only on the git tag).
+Image tags: `latest`, `1.0.5`, `1.0` (the `v` prefix is only on the git tag).
 
 Compose uses the published image name and can build the same image locally.
 `TG_UID`/`TG_GID` must match the owner of the mounted files; the default is
@@ -200,8 +201,9 @@ phone number, code or password.
 - **Window** offers 24/7, 09:00–22:00, 10:00–20:00, 18:00–23:00, or a custom
   `HH:MM-HH:MM` (24-hour). Windows may cross midnight. Evaluated in the
   campaign's timezone, IST by default.
-- **Delete after** opens the auto-delete window: off, 5 min–24 h presets, or
-  custom minutes. See [Status and logs](#status-and-logs) for behaviour.
+- **🧹 Delete messages** opens the cleanup window: pick a recent preset or a
+  custom IST range. The bot scans matching messages, shows the count and waits
+  for confirmation before deleting. See [Status and logs](#status-and-logs).
 - **Days** is `all` or `mon,tue,wed,thu,fri`.
 - **Groups** opens the group manager: **➕ Add more** appends, **🆕 New list**
   replaces.
@@ -241,12 +243,13 @@ ids.
   flood waits. The state file keeps 200.
 - All timestamps are **IST, 12-hour with AM/PM** (`22/11/26 9:30 PM`). Window
   hours are the only 24-hour values.
-- **Auto-delete**: a campaign option (on the campaign screen, **Delete after**)
-  deletes each message sent by that campaign after the chosen window. Off,
-  presets or custom minutes (0 turns it off). The setting applies to messages
-  sent after you change it; pending messages keep their schedule. If the sender
-  account cannot delete (permission, FloodWait, too old), the failure is logged
-  and the entry is dropped.
+- **Cleanup window**: on a campaign, **🧹 Delete messages** removes messages
+  that this campaign's account already sent in this campaign's groups, whose
+  timestamp is inside a chosen window. Choose Last 1/6/12/24 h or Custom with
+  `DD/MM/YY HH:MM - DD/MM/YY HH:MM` in IST. It only matches outgoing messages
+  whose text equals the campaign's current post, so manual chat messages are
+  not included. It shows the group breakdown and count and requires a explicit
+  confirmation before deleting. Deletion is permanent; failures are logged.
 - **Deletion check**: one hour after each successful group send, the same sender
   account asks Telegram whether that message id still exists. It is a one-shot
   check — after the result the entry is dropped and never monitored again.
@@ -396,12 +399,13 @@ python app.py --version       version
 - The minimum scheduled gap between groups is 15 s; run-once uses 10 s.
 - Numeric ids only resolve for chats the account has in its dialog list.
 - Session files are not encrypted at rest. Protect the host.
-- Deletion and auto-delete checks run in a background loop every 15 s. The
-  one-hour check happens about one hour after sending (within ~15 s). Messages
-  from auto-delete campaigns do not trigger the "deleted" notification for their
-  own scheduled deletion. Only messages sent after v1.0.3 are tracked for the
-  1-hour check, and messages sent after v1.0.4 for auto-delete; there is no
-  backfill for older sends.
+- The one-hour deletion check runs in a background loop every 15 s, so the
+  check happens about one hour after sending (within ~15 s). Only messages sent
+  after v1.0.3 are tracked for that check; there is no backfill for older sends.
+- Cleanup only deletes messages that already exist and match the campaign's
+  current post. It is not a scheduled auto-delete for future sends.
+- Control-bot sessions are named `sessions/control-<bot id>.session`, so
+  switching to a different bot token does not reuse the old bot's session.
 - If `BOT_TOKEN` is revoked, regenerate a token in @BotFather, update `.env`,
   then `docker compose up -d`. The bot logs a clear error and exits without
   starting sender workers, so it cannot resend due campaigns in a restart loop.

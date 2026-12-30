@@ -44,7 +44,7 @@ from telethon.errors import (
 from telethon.extensions import html as tg_html
 import qrcode
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "accounts.json"
@@ -61,6 +61,10 @@ SLUG = re.compile(r"^[a-z0-9_-]{1,30}$")
 NAME = re.compile(r"^[a-z0-9_-]{1,24}$")
 PLACEHOLDER = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 WINDOW_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
+CLEANUP_WINDOW_RE = re.compile(
+    r"^(\d{1,2}/\d{1,2}/\d{2})\s+(\d{1,2}:\d{2})\s*[-–]\s*"
+    r"(\d{1,2}/\d{1,2}/\d{2})\s+(\d{1,2}:\d{2})$"
+)
 DAYS = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 
 DEFAULT_CAMPAIGN = {
@@ -68,7 +72,6 @@ DEFAULT_CAMPAIGN = {
     "groups": [],
     "interval_min": 60,
     "delay_s": 30,
-    "delete_after_min": 0,
     "window": {"start": "09:00", "end": "22:00", "tz": "Asia/Kolkata"},
     "days": ["all"],
     "active_from": None,
@@ -82,7 +85,6 @@ WINDOW_PRESETS = [
     ("10:00–20:00", "10:00", "20:00"),
     ("18:00–23:00", "18:00", "23:00"),
 ]
-DELETE_AFTER_PRESETS = [0, 5, 15, 30, 60, 120, 360, 720, 1440]
 
 HINTS = {
     "interval": "Send the interval in minutes (minimum 5).",
@@ -93,8 +95,9 @@ HINTS = {
                "Comma-separated @name, t.me/+invite (already joined), or -100… id."),
     "addgroups": ("Send groups to add, comma-separated. @name, t.me/+invite "
                   "(already joined), or -100… id. Existing ones are skipped."),
-    "deleteafter": ("Send the auto-delete window in minutes (1 or more; "
-                    "0 turns it off)."),
+    "cleanupwindow": ("Send the cleanup window in IST as "
+                      "DD/MM/YY HH:MM - DD/MM/YY HH:MM "
+                      "(example: 30/12/26 03:00 - 30/12/26 11:30)."),
 }
 
 log = logging.getLogger("broadcaster")
@@ -627,117 +630,6 @@ def schedule_deletion_check(account: str, campaign: str, post: str, chat,
     return key
 
 
-def delete_after_text(minutes) -> str:
-    minutes = int(minutes or 0)
-    if minutes <= 0:
-        return "off"
-    if minutes < 60:
-        return f"{minutes} min"
-    hours, rest = divmod(minutes, 60)
-    if not rest:
-        return f"{hours} h"
-    return f"{hours} h {rest} min"
-
-
-def schedule_auto_delete(account: str, campaign: str, post: str, chat,
-                         entity, message_id: int, minutes: int,
-                         sent_at: float | None = None) -> str:
-    now = time.time() if sent_at is None else sent_at
-    key = f"{account}:{campaign}:{chat}:{message_id}:{int(now * 1000)}"
-    entries = STATE.get("_auto_deletes")
-    if not isinstance(entries, dict):
-        entries = {}
-        STATE["_auto_deletes"] = entries
-    entries[key] = {
-        "account": account,
-        "campaign": campaign,
-        "post": post,
-        "chat": chat,
-        "group": group_label(chat, entity),
-        "message_id": message_id,
-        "sent_at": now,
-        "delete_at": now + int(minutes) * 60,
-        "minutes": int(minutes),
-    }
-    save_state()
-    return key
-
-
-def drop_deletion_checks(account, chat, message_id) -> bool:
-    checks = STATE.get("_deletion_checks")
-    if not isinstance(checks, dict):
-        return False
-    drop = [
-        key for key, entry in checks.items()
-        if isinstance(entry, dict)
-        and entry.get("account") == account
-        and entry.get("chat") == chat
-        and entry.get("message_id") == message_id
-    ]
-    for key in drop:
-        checks.pop(key, None)
-    return bool(drop)
-
-
-async def delete_sent_message(acc: Account, entry: dict) -> tuple[str, str]:
-    if not acc.ready or acc.client is None:
-        return "error", "account not connected"
-    try:
-        entity = await acc.client.get_entity(entry.get("chat"))
-        await acc.client.delete_messages(entity, [entry.get("message_id")])
-    except FloodWaitError as exc:
-        return "error", f"flood wait {exc.seconds}s"
-    except Exception as exc:
-        return "error", type(exc).__name__
-    return "deleted", ""
-
-
-async def check_due_auto_deletes(now: float | None = None) -> int:
-    now = time.time() if now is None else now
-    handled = 0
-    for uid in list(USERS):
-        if uid not in USERS:
-            continue
-        token = CURRENT.set(uid)
-        try:
-            entries = STATE.get("_auto_deletes")
-            if not isinstance(entries, dict) or not entries:
-                continue
-            due = [
-                key for key, entry in list(entries.items())
-                if isinstance(entry, dict)
-                and float(entry.get("delete_at", 0)) <= now
-            ]
-            for key in due:
-                entry = entries.get(key)
-                if not isinstance(entry, dict):
-                    continue
-                # Auto-deletion is intentional: do not let the 1h check report it
-                # back as an unexpected deletion.
-                if drop_deletion_checks(entry.get("account"), entry.get("chat"),
-                                        entry.get("message_id")):
-                    save_state()
-                acc = ACCOUNTS.get(entry.get("account"))
-                if acc is None:
-                    result, detail = "error", "account missing"
-                else:
-                    result, detail = await delete_sent_message(acc, entry)
-                entries.pop(key, None)
-                save_state()
-                handled += 1
-                label = (f"{entry.get('account')}/{entry.get('campaign')} · "
-                         f"{entry.get('group')}")
-                if result == "deleted":
-                    log_event(f"{label}: message auto-deleted")
-                else:
-                    log_event(f"{label}: auto-delete failed ({detail})")
-        except Exception:
-            log.exception("auto-delete check failed for user %s", uid)
-        finally:
-            CURRENT.reset(token)
-    return handled
-
-
 async def verify_message(acc: Account, check: dict) -> tuple[str, str]:
     if not acc.ready or acc.client is None:
         return "error", "account not connected"
@@ -830,11 +722,200 @@ async def check_due_deletions(now: float | None = None) -> int:
     return checked
 
 
+def parse_cleanup_window(raw: str):
+    match = CLEANUP_WINDOW_RE.match(raw.strip())
+    if not match:
+        return "Format: DD/MM/YY HH:MM - DD/MM/YY HH:MM (IST)."
+    try:
+        start = datetime.strptime(f"{match.group(1)} {match.group(2)}",
+                                  "%d/%m/%y %H:%M").replace(tzinfo=IST)
+        end = datetime.strptime(f"{match.group(3)} {match.group(4)}",
+                                "%d/%m/%y %H:%M").replace(tzinfo=IST)
+    except ValueError:
+        return "Invalid date/time. Use DD/MM/YY HH:MM."
+    if end <= start:
+        return "End must be after start."
+    return start.timestamp(), end.timestamp()
+
+
+async def scan_campaign_window(cname: str, start_ts: float, end_ts: float):
+    camp = campaign_of(cname)
+    if not camp:
+        return [], ["campaign no longer exists"]
+    acc = ACCOUNTS.get(camp.get("account") or "")
+    post_name = camp.get("post") or ""
+    path = POSTS / post_name
+    if not post_name or not path.exists():
+        return [], ["campaign post is missing"]
+    if acc is None or not acc.ready or acc.client is None:
+        return [], ["sender account is not connected"]
+    template = path.read_text(encoding="utf-8")
+    end_dt = datetime.fromtimestamp(end_ts, IST)
+    found, errors = [], []
+    for entry in camp.get("groups") or []:
+        chat, extra = split_group(entry)
+        if not chat:
+            continue
+        try:
+            entity = await acc.client.get_entity(chat)
+        except Exception as exc:
+            errors.append(f"{chat}: resolve {type(exc).__name__}")
+            continue
+        values = {
+            "title": getattr(entity, "title", None) or getattr(entity, "first_name", "") or chat,
+            "username": getattr(entity, "username", "") or "",
+            **extra,
+        }
+        body = render(template, values)
+        try:
+            expected = tg_html.parse(body)[0].strip()
+        except Exception:
+            expected = body.strip()
+        ids = []
+        try:
+            async for msg in acc.client.iter_messages(entity, offset_date=end_dt,
+                                                      wait_time=1):
+                when = msg.date.timestamp()
+                if when < start_ts:
+                    break
+                if when > end_ts or not getattr(msg, "out", False):
+                    continue
+                if expected and (msg.message or "").strip() != expected:
+                    continue
+                ids.append(msg.id)
+        except Exception as exc:
+            errors.append(f"{group_label(chat, entity)}: {type(exc).__name__}")
+        if ids:
+            found.append({"chat": chat, "group": group_label(chat, entity),
+                          "ids": ids})
+    return found, errors
+
+
+def cleanup_window_label(start_ts: float, end_ts: float) -> str:
+    return f"{fmt_ist(start_ts)} – {fmt_ist(end_ts)} IST"
+
+
+async def cleanup_scan_and_offer(progress, cname: str, start_ts: float,
+                                 end_ts: float) -> None:
+    found, errors = await scan_campaign_window(cname, start_ts, end_ts)
+    count = sum(len(item["ids"]) for item in found)
+    window = esc(cleanup_window_label(start_ts, end_ts))
+    if not found:
+        lines = [f"🧹 <b>No matching messages found</b>",
+                 f"Campaign: <code>{esc(cname)}</code>",
+                 f"Window: {window}"]
+        if errors:
+            lines.append("")
+            lines.append("Warnings:")
+            lines.extend(f"· {esc(e)}" for e in errors[:5])
+        await progress.edit(
+            "\n".join(lines),
+            buttons=[[Button.inline("‹ back", f"delwindow:{cname}".encode())]],
+            parse_mode="html",
+        )
+        return
+    UI["cleanup"] = {
+        "cname": cname,
+        "account": campaign_owner(cname),
+        "start": start_ts,
+        "end": end_ts,
+        "groups": found,
+        "count": count,
+    }
+    lines = [
+        "🧹 <b>Delete messages in this window?</b>",
+        f"Campaign: <code>{esc(cname)}</code>",
+        f"Window: {window}",
+        f"Matches: <b>{count}</b> message(s) across {len(found)} group(s)",
+        "",
+    ]
+    for item in found:
+        lines.append(f"· {esc(item['group'])}: {len(item['ids'])}")
+    if errors:
+        lines.append("")
+        lines.append("Warnings:")
+        lines.extend(f"· {esc(e)}" for e in errors[:5])
+    lines.append("")
+    lines.append("This only matches messages sent by this campaign's account "
+                 "whose text equals this campaign's post. Deletion is permanent.")
+    await progress.edit(
+        "\n".join(lines),
+        buttons=[
+            [Button.inline(f"🗑 Delete {count} messages", b"cleanupgo",
+                           style="danger")],
+            [Button.inline("‹ cancel", f"delwindow:{cname}".encode())],
+        ],
+        parse_mode="html",
+    )
+
+
+async def run_cleanup_job(uid: int, control, chat_id: int, message_id: int,
+                          job: dict) -> None:
+    CURRENT.set(uid)
+    cname = job.get("cname") or ""
+    acc = ACCOUNTS.get(job.get("account") or "")
+    deleted = failed = 0
+    notes: list[str] = []
+    if acc is None or not acc.ready or acc.client is None:
+        failed = int(job.get("count") or 0)
+        notes.append("sender account is not connected")
+    else:
+        for item in job.get("groups") or []:
+            ids = list(item.get("ids") or [])
+            if not ids:
+                continue
+            label = item.get("group") or item.get("chat")
+            try:
+                entity = await acc.client.get_entity(item.get("chat"))
+            except Exception as exc:
+                failed += len(ids)
+                notes.append(f"{label}: resolve {type(exc).__name__}")
+                continue
+            for offset in range(0, len(ids), 100):
+                chunk = ids[offset:offset + 100]
+                ok = False
+                for attempt in (0, 1):
+                    try:
+                        await acc.client.delete_messages(entity, chunk)
+                        ok = True
+                        break
+                    except FloodWaitError as exc:
+                        if attempt == 0 and exc.seconds <= 300:
+                            log.warning("cleanup flood wait %ss", exc.seconds)
+                            await asyncio.sleep(exc.seconds + 1)
+                            continue
+                        notes.append(f"{label}: flood wait {exc.seconds}s")
+                        break
+                    except Exception as exc:
+                        notes.append(f"{label}: {type(exc).__name__}")
+                        break
+                if ok:
+                    deleted += len(chunk)
+                else:
+                    failed += len(chunk)
+    lines = [
+        "🧹 <b>Cleanup finished</b>",
+        f"Campaign: <code>{esc(cname)}</code>",
+        f"Window: {esc(cleanup_window_label(job['start'], job['end']))}",
+        f"Deleted: <b>{deleted}</b> · Failed: <b>{failed}</b>",
+    ]
+    if notes:
+        lines.append("")
+        lines.append("Notes:")
+        lines.extend(f"· {esc(note)}" for note in notes[:8])
+    text = "\n".join(lines)
+    log_event(f"{job.get('account')}/{cname}: cleanup deleted {deleted}, failed {failed}")
+    buttons = [[Button.inline("‹ campaign", f"camp:{cname}".encode())]]
+    try:
+        await control.edit_message(chat_id, message_id, text,
+                                   buttons=buttons, parse_mode="html")
+    except Exception:
+        await notify_user(uid, text)
+
+
 async def maintenance_loop() -> None:
     while True:
         try:
-            # Auto-delete first so its own deletion is not reported as unexpected.
-            await check_due_auto_deletes()
             await check_due_deletions()
         except Exception:
             log.exception("maintenance loop failed")
@@ -853,6 +934,7 @@ async def deliver(acc: Account, entity, body: str):
         except FloodWaitError as exc:
             if attempt or exc.seconds > 3600:
                 return "abort", f"flood wait {exc.seconds}s", None
+            log.warning("flood wait %ss before retrying send", exc.seconds)
             await asyncio.sleep(exc.seconds + 2)
         except PeerFloodError:
             return "abort", "PEER_FLOOD", None
@@ -923,11 +1005,6 @@ async def run_cycle(acc: Account, cname: str, camp: dict,
                 sent_at = time.time()
                 schedule_deletion_check(acc.name, cname, post_name, chat,
                                         entity, message_id, sent_at=sent_at)
-                delete_after = int(camp.get("delete_after_min") or 0)
-                if delete_after > 0:
-                    schedule_auto_delete(acc.name, cname, post_name, chat,
-                                         entity, message_id, delete_after,
-                                         sent_at=sent_at)
         elif status == "skipped":
             skipped += 1
             notes.append(f"{chat}: {detail}")
@@ -1025,15 +1102,14 @@ def move_campaign(cname: str, dst: str) -> bool:
 
 
 def update_state_refs(field: str, old, new) -> None:
+    checks = STATE.get("_deletion_checks")
+    if not isinstance(checks, dict):
+        return
     changed = False
-    for store in ("_deletion_checks", "_auto_deletes"):
-        entries = STATE.get(store)
-        if not isinstance(entries, dict):
-            continue
-        for entry in entries.values():
-            if isinstance(entry, dict) and entry.get(field) == old:
-                entry[field] = new
-                changed = True
+    for check in checks.values():
+        if isinstance(check, dict) and check.get(field) == old:
+            check[field] = new
+            changed = True
     if changed:
         save_state()
 
@@ -1111,7 +1187,6 @@ def campaign_panel(cname: str):
         f"{round(camp.get('delay_s') * JITTER_FLOOR)}–{camp.get('delay_s')} s)",
         f"Window: {esc(window_text(window))} {esc(window.get('tz', ''))}",
         f"Days: {esc(','.join(camp.get('days') or ['all']))}",
-        f"Delete after: {delete_after_text(camp.get('delete_after_min'))}",
         f"Next: {next_run_text(camp, next_ts)}",
     ]
     if result:
@@ -1132,12 +1207,11 @@ def campaign_panel(cname: str):
                        f"quick:delay:{cname}".encode())],
         [Button.inline(f"Window: {window_text(window)}",
                        f"win:{cname}".encode())],
-        [Button.inline(f"Delete after: {delete_after_text(camp.get('delete_after_min'))}",
-                       f"delafter:{cname}".encode())],
         [Button.inline(f"Days: {','.join(camp.get('days') or ['all'])}",
                        f"pend:days:{cname}".encode())],
         [Button.inline(f"Groups: {len(camp.get('groups') or [])}",
                        f"groups:{cname}".encode())],
+        [Button.inline("🧹 Delete messages", f"delwindow:{cname}".encode())],
         [Button.inline("⏸ pause" if camp.get("enabled") else "▶️ enable",
                        f"toggle:{cname}".encode(),
                        style="danger" if camp.get("enabled") else "success"),
@@ -1261,32 +1335,32 @@ def window_panel(cname: str):
     return text, rows
 
 
-def deleteafter_panel(cname: str):
-    camp = campaign_of(cname) or {}
-    minutes = int(camp.get("delete_after_min") or 0)
+def delete_window_panel(cname: str):
+    camp = campaign_of(cname)
+    if not camp:
+        return ("That campaign no longer exists.",
+                [[Button.inline("‹ home", b"home")]])
+    owner = camp.get("account") or "—"
     text = (
-        "🗑 <b>Delete messages</b>\n\n"
-        f"Campaign: <b>{esc(cname)}</b>\n"
-        f"Current: <b>{delete_after_text(minutes)}</b>\n\n"
-        "Each message sent by this campaign is deleted by its sender account "
-        "after the chosen window. Off keeps messages. The setting applies to "
-        "messages sent after you change it.\n\n"
-        "Send a custom number of minutes (1 or more; 0 = off), or tap a preset.\n"
-        "Telegram may refuse deletion if the account lacks permission or the "
-        "message is too old."
+        "🧹 <b>Delete messages in a time window</b>\n\n"
+        f"Campaign: <code>{esc(cname)}</code> · account: <b>{esc(owner)}</b>\n\n"
+        "This removes messages sent by this campaign's account in this "
+        "campaign's groups when the message time is inside the window and its "
+        "text matches this campaign's post. It is a one-time cleanup and cannot "
+        "be undone.\n\n"
+        "Choose a recent window, or tap Custom and send (IST):\n"
+        "<code>DD/MM/YY HH:MM - DD/MM/YY HH:MM</code>\n"
+        "Example: <code>30/12/26 03:00 - 30/12/26 11:30</code>"
     )
-    rows, row = [], []
-    for value in DELETE_AFTER_PRESETS:
-        label = "off" if value == 0 else delete_after_text(value)
-        row.append(Button.inline(label, f"delset:{cname}:{value}".encode()))
-        if len(row) == 3:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([Button.inline("✏️ Custom", f"delcustom:{cname}".encode(),
-                               style="success")])
-    rows.append([Button.inline("‹ back", f"camp:{cname}".encode())])
+    rows = [
+        [Button.inline("Last 1 h", f"cleanpreset:{cname}:1".encode()),
+         Button.inline("Last 6 h", f"cleanpreset:{cname}:6".encode())],
+        [Button.inline("Last 12 h", f"cleanpreset:{cname}:12".encode()),
+         Button.inline("Last 24 h", f"cleanpreset:{cname}:24".encode())],
+        [Button.inline("✏️ Custom", f"cleancustom:{cname}".encode(),
+                       style="success")],
+        [Button.inline("‹ back", f"camp:{cname}".encode())],
+    ]
     return text, rows
 
 
@@ -1387,7 +1461,7 @@ PANELS = {
     "quickset": quickset_panel,
     "groups": groups_panel,
     "window": window_panel,
-    "deleteafter": deleteafter_panel,
+    "deletewindow": delete_window_panel,
     "accountpick": account_picker,
     "posts": posts_panel,
     "postpick": posts_panel,
@@ -1414,10 +1488,17 @@ async def send_panel(event, screen: str, *args) -> None:
 
 async def on_callback(event) -> None:
     if event.sender_id not in ALLOWED:
-        await event.answer("Not allowed.", alert=True)
+        try:
+            await event.answer("Not allowed.", alert=True)
+        except Exception:
+            pass
         return
     CURRENT.set(event.sender_id)
-    await event.answer()
+    try:
+        await event.answer()
+    except Exception as exc:
+        # A frozen/limited bot can reject callback answers; still handle the tap.
+        log.warning("callback answer failed: %s", type(exc).__name__)
     try:
         await dispatch_callback(event)
     except Exception:
@@ -1437,6 +1518,24 @@ async def dispatch_callback(event) -> None:
         await open_screen(event, "status")
     elif data == "logs":
         await open_screen(event, "logs")
+    elif data == "cleanupgo":
+        job = UI.get("cleanup")
+        if not job:
+            await event.edit("No cleanup pending. Start again from the campaign.",
+                             buttons=[[Button.inline("‹ home", b"home")]])
+            return
+        UI["cleanup"] = None
+        await event.edit(f"🗑 Deleting {job['count']} messages…", buttons=None)
+        TASKS.append(asyncio.create_task(run_cleanup_job(
+            CURRENT.get(), event.client, event.chat_id, event.message_id, job
+        )))
+    elif data == "cleanupcancel":
+        job = UI.get("cleanup") or {}
+        UI["cleanup"] = None
+        if job.get("cname"):
+            await open_screen(event, "deletewindow", job["cname"])
+        else:
+            await open_screen(event, "home")
     elif data == "addacc":
         await start_login(event)
     elif data == "logincancel":
@@ -1603,22 +1702,29 @@ async def dispatch_callback(event) -> None:
         rows = [[Button.inline("‹ cancel", f"win:{parts[1]}".encode())]]
         await show(event, HINTS["window"], rows)
         UI["pending"] = ("window", parts[1])
-    elif parts[0] == "delafter":
-        await open_screen(event, "deleteafter", parts[1])
-    elif parts[0] == "delset":
-        camp = campaign_of(parts[1])
+    elif parts[0] == "delwindow":
+        await open_screen(event, "deletewindow", parts[1])
+    elif parts[0] == "cleanpreset":
+        cname = parts[1]
         try:
-            minutes = int(parts[2])
+            hours = int(parts[2])
         except (ValueError, IndexError):
-            minutes = -1
-        if camp and minutes >= 0:
-            camp["delete_after_min"] = minutes
-            save_config()
-        await open_screen(event, "deleteafter", parts[1])
-    elif parts[0] == "delcustom":
-        rows = [[Button.inline("‹ cancel", f"delafter:{parts[1]}".encode())]]
-        await show(event, HINTS["deleteafter"], rows)
-        UI["pending"] = ("deleteafter", parts[1])
+            hours = 0
+        if hours <= 0:
+            await open_screen(event, "deletewindow", cname)
+            return
+        end = datetime.now(IST)
+        start = end - timedelta(hours=hours)
+        await event.edit("🔎 Scanning messages in the window…",
+                         buttons=[[Button.inline("‹ cancel",
+                                                 f"delwindow:{cname}".encode())]])
+        await cleanup_scan_and_offer(event, cname,
+                                     start.timestamp(), end.timestamp())
+    elif parts[0] == "cleancustom":
+        rows = [[Button.inline("‹ cancel",
+                               f"delwindow:{parts[1]}".encode())]]
+        await show(event, HINTS["cleanupwindow"], rows)
+        UI["pending"] = ("cleanupwindow", parts[1])
     elif parts[0] == "groups":
         await open_screen(event, "groups", parts[1])
     elif parts[0] == "gadd":
@@ -2145,11 +2251,6 @@ def apply_pending(kind: str, cname: str, raw: str) -> str | None:
                 "end": f"{int(match.group(3)):02d}:{match.group(4)}",
                 "tz": (camp.get("window") or {}).get("tz", "Asia/Kolkata"),
             }
-        elif kind == "deleteafter":
-            minutes = int(value)
-            if minutes < 0:
-                return "Send a positive number of minutes, or 0 to turn it off."
-            camp["delete_after_min"] = minutes
         elif kind == "days":
             items = [d.strip().lower()[:3] for d in value.split(",") if d.strip()]
             if not items or any(d not in DAYS and d != "all" for d in items):
@@ -2261,6 +2362,17 @@ async def on_message(event) -> None:
                 UI["pending"] = None
             return
 
+        if kind == "cleanupwindow":
+            parsed = parse_cleanup_window(text)
+            if isinstance(parsed, str):
+                await event.reply(f"⚠️ {parsed}")
+                return
+            UI["pending"] = None
+            progress = await event.reply("🔎 Scanning messages in the window…")
+            await cleanup_scan_and_offer(progress, pending[1],
+                                         parsed[0], parsed[1])
+            return
+
         UI["pending"] = None
         cname = pending[1]
         if cname not in campaigns():
@@ -2345,7 +2457,10 @@ async def run_bot() -> None:
     # Authenticate the control bot before touching any sender session. If the
     # token is bad/revoked, exit cleanly so no worker can send due campaigns in a
     # restart loop.
-    bot = TelegramClient(str(ROOT / "sessions" / "control"), API_ID, API_HASH)
+    bot_id = BOT_TOKEN.split(":", 1)[0]
+    control = ROOT / "sessions" / (
+        f"control-{bot_id}" if bot_id.isdigit() else "control")
+    bot = TelegramClient(str(control), API_ID, API_HASH)
     bot.add_event_handler(on_message, events.NewMessage())
     bot.add_event_handler(on_callback, events.CallbackQuery())
     try:
@@ -2618,84 +2733,6 @@ async def _deletion_check() -> None:
             USERS[test_uid] = saved_user
 
 
-async def _auto_delete_check() -> None:
-    from types import SimpleNamespace as NS
-
-    global CONFIG_PATH, STATE_PATH
-    test_uid = 424245
-    root = Path(tempfile.mkdtemp())
-    saved_paths = (CONFIG_PATH, STATE_PATH)
-    saved_user = USERS.get(test_uid)
-    token = CURRENT.set(test_uid)
-    USERS[test_uid] = make_user(test_uid)
-    user = USERS[test_uid]
-    user["posts"] = root / "posts"
-    user["sessions"] = root / "sessions"
-
-    class FakeClient:
-        def __init__(self):
-            self.deleted = []
-
-        async def get_entity(self, chat):
-            return NS(title="Auto Group", username="autogroup")
-
-        async def delete_messages(self, entity, ids, **kwargs):
-            if 12 in ids:
-                raise RuntimeError("denied")
-            self.deleted.append(list(ids))
-
-    try:
-        CONFIG_PATH = root / "accounts.json"
-        STATE_PATH = root / "state.json"
-        acc = Account("a", "a")
-        acc.ready = True
-        acc.client = FakeClient()
-        ACCOUNTS["a"] = acc
-        entity = NS(title="Auto Group", username="autogroup")
-        now = 2_000_000_000.0
-
-        key1 = schedule_auto_delete("a", "camp", "ad.html", "@g", entity,
-                                    10, 30, sent_at=now - 1801)
-        key2 = schedule_auto_delete("a", "camp", "ad.html", "@g", entity,
-                                    11, 5, sent_at=now)
-        key3 = schedule_auto_delete("a", "camp", "ad.html", "@g", entity,
-                                    12, 1, sent_at=now - 61)
-        auto = STATE["_auto_deletes"]
-        assert auto[key1]["delete_at"] - auto[key1]["sent_at"] == 30 * 60
-        assert auto[key2]["delete_at"] - auto[key2]["sent_at"] == 5 * 60
-        assert delete_after_text(0) == "off"
-        assert delete_after_text(30) == "30 min"
-        assert delete_after_text(60) == "1 h"
-        assert delete_after_text(90) == "1 h 30 min"
-
-        # The 1h external-deletion check must be dropped with an auto-delete.
-        check_key = schedule_deletion_check("a", "camp", "ad.html", "@g",
-                                            entity, 10, sent_at=now - 1801)
-        assert check_key in STATE["_deletion_checks"]
-        assert await check_due_auto_deletes(now=now) == 2
-        assert acc.client.deleted == [[10]]
-        assert key1 not in auto and key3 not in auto
-        assert key2 in auto
-        assert check_key not in STATE["_deletion_checks"]
-        assert any("message auto-deleted" in e["text"] for e in STATE["_log"])
-        assert any("auto-delete failed (RuntimeError)" in e["text"]
-                   for e in STATE["_log"])
-
-        # Rename hooks update both pending auto-deletes and checks.
-        update_state_refs("campaign", "camp", "camp2")
-        assert auto[key2]["campaign"] == "camp2"
-        assert await check_due_auto_deletes(now=now + 301) == 1
-        assert auto == {}
-        assert acc.client.deleted[-1] == [11]
-    finally:
-        CONFIG_PATH, STATE_PATH = saved_paths
-        CURRENT.reset(token)
-        if saved_user is None:
-            USERS.pop(test_uid, None)
-        else:
-            USERS[test_uid] = saved_user
-
-
 async def _auth_order_check() -> None:
     global TelegramClient, start_user_client, CONFIG_PATH, STATE_PATH, ROOT
     global API_ID, API_HASH, BOT_TOKEN, OWNER_ID, ALLOWED
@@ -2744,6 +2781,115 @@ async def _auth_order_check() -> None:
          API_ID, API_HASH, BOT_TOKEN, OWNER_ID, ALLOWED, saved_users) = saved
         USERS.clear()
         USERS.update(saved_users)
+
+
+async def _cleanup_check() -> None:
+    from types import SimpleNamespace as NS
+
+    global CONFIG_PATH, STATE_PATH
+    test_uid = 424246
+    root = Path(tempfile.mkdtemp())
+    saved_paths = (CONFIG_PATH, STATE_PATH)
+    saved_user = USERS.get(test_uid)
+    token = CURRENT.set(test_uid)
+    USERS[test_uid] = make_user(test_uid)
+    user = USERS[test_uid]
+    user["posts"] = root / "posts"
+    user["posts"].mkdir()
+    user["sessions"] = root / "sessions"
+    (user["posts"] / "p.html").write_text("hello {{title}}", encoding="utf-8")
+
+    start_dt = datetime(2026, 12, 30, 3, 0, tzinfo=IST)
+    end_dt = start_dt + timedelta(hours=1)
+    tests = [
+        (5, end_dt + timedelta(minutes=1), True, "hello Test Group"),
+        (4, start_dt + timedelta(minutes=30), True, "hello Test Group"),
+        (3, start_dt + timedelta(minutes=20), False, "hello Test Group"),
+        (2, start_dt + timedelta(minutes=10), True, "manual text"),
+        (1, start_dt - timedelta(minutes=1), True, "hello Test Group"),
+    ]
+
+    class FakeClient:
+        def __init__(self):
+            self.deleted = []
+
+        async def get_entity(self, chat):
+            return NS(title="Test Group", username="testgroup")
+
+        async def iter_messages(self, entity, offset_date=None, wait_time=None):
+            for mid, when, out, body in tests:
+                yield NS(id=mid, date=when, out=out, message=body)
+
+        async def delete_messages(self, entity, ids, **kwargs):
+            self.deleted.append(list(ids))
+
+    class FakeProgress:
+        def __init__(self):
+            self.edits = []
+
+        async def edit(self, text, **kwargs):
+            self.edits.append((text, kwargs))
+
+    class FakeControl:
+        def __init__(self):
+            self.edits = []
+
+        async def edit_message(self, chat_id, message_id, text, **kwargs):
+            self.edits.append((chat_id, message_id, text, kwargs))
+
+    try:
+        CONFIG_PATH = root / "accounts.json"
+        STATE_PATH = root / "state.json"
+        acc = Account("a", "a")
+        acc.ready = True
+        acc.client = FakeClient()
+        ACCOUNTS["a"] = acc
+        CFG["campaigns"]["c"] = {"account": "a", "post": "p.html", "groups": ["@g"]}
+
+        parsed = parse_cleanup_window("30/12/26 03:00 - 30/12/26 11:30")
+        assert isinstance(parsed, tuple)
+        assert abs(parsed[0] - datetime(2026, 12, 30, 3, 0, tzinfo=IST).timestamp()) < 1
+        assert isinstance(parse_cleanup_window("bad"), str)
+        assert "after start" in parse_cleanup_window(
+            "30/12/26 03:00 - 30/12/26 02:00")
+
+        found, errors = await scan_campaign_window(
+            "c", start_dt.timestamp(), end_dt.timestamp())
+        assert not errors, errors
+        assert len(found) == 1 and found[0]["ids"] == [4], found
+        assert found[0]["group"] == "Test Group (@testgroup)"
+
+        progress = FakeProgress()
+        await cleanup_scan_and_offer(progress, "c", start_dt.timestamp(),
+                                     end_dt.timestamp())
+        job = UI["cleanup"]
+        assert job["count"] == 1 and job["groups"][0]["ids"] == [4]
+        text, kwargs = progress.edits[-1]
+        assert "Delete messages in this window?" in text
+        assert any(b.type.data == b"cleanupgo" for row in kwargs["buttons"]
+                   for b in row)
+        for row in kwargs["buttons"]:
+            for b in row:
+                assert len(b.type.data) <= 64
+
+        control = FakeControl()
+        await run_cleanup_job(test_uid, control, 10, 20, job)
+        assert acc.client.deleted == [[4]]
+        assert "Deleted: <b>1</b>" in control.edits[-1][2]
+        assert any("cleanup deleted 1, failed 0" in e["text"]
+                   for e in STATE["_log"])
+
+        text, rows = delete_window_panel("c")
+        for row in rows:
+            for b in row:
+                assert len(b.type.data) <= 64
+    finally:
+        CONFIG_PATH, STATE_PATH = saved_paths
+        CURRENT.reset(token)
+        if saved_user is None:
+            USERS.pop(test_uid, None)
+        else:
+            USERS[test_uid] = saved_user
 
 
 def self_check() -> None:
@@ -2862,11 +3008,6 @@ def self_check() -> None:
         for row in rows:
             for b in row:
                 assert len(b.type.data) <= 64
-        text, rows = deleteafter_panel("renamed")
-        assert any("Delete" in text for _ in [0])
-        for row in rows:
-            for b in row:
-                assert len(b.type.data) <= 64
 
         user["state"] = {}
         log_event("hello")
@@ -2902,7 +3043,7 @@ def self_check() -> None:
 
     asyncio.run(_login_check())
     asyncio.run(_deletion_check())
-    asyncio.run(_auto_delete_check())
+    asyncio.run(_cleanup_check())
     asyncio.run(_auth_order_check())
     print("self-check: OK")
 

@@ -4,6 +4,25 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.5] - 2026-12-30
+
+### Changed
+
+- Replaced scheduled auto-delete with a one-time **Cleanup window** on each
+  campaign: delete existing messages sent by the campaign account in its
+  groups within a chosen time window. Presets: Last 1/6/12/24 h; Custom takes
+  `DD/MM/YY HH:MM - DD/MM/YY HH:MM` in IST.
+- Cleanup scans first, matches only outgoing messages whose text equals the
+  campaign's current post, shows per-group counts, and requires confirmation.
+  Failures and results are logged.
+
+### Fixed
+
+- Control-bot session files are scoped to the bot id (`control-<id>.session`) so
+  a new bot token does not reuse an old bot's authorized session.
+- `on_callback` no longer aborts the whole tap when Telegram rejects the callback
+  answer (`FrozenMethodInvalidError`); it logs and still dispatches the action.
+
 ## [1.0.4] - 2026-12-30
 
 ### Added
